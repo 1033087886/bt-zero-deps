@@ -23,6 +23,30 @@ function setBit(bitfield, index) {
   bitfield[byteIndex] |= (0x80 >> bitIndex);
 }
 
+function setAllBits(bitfield, pieceCount) {
+  bitfield.fill(0xff);
+  if (!Number.isInteger(pieceCount) || pieceCount <= 0) {
+    return;
+  }
+
+  const extraBits = (bitfield.length * 8) - pieceCount;
+  if (extraBits <= 0) return;
+
+  const lastIndex = bitfield.length - 1;
+  const validBits = 8 - extraBits;
+  bitfield[lastIndex] &= (0xff << (8 - validBits)) & 0xff;
+}
+
+function countSetPieces(bitfield, pieceCount) {
+  let count = 0;
+  for (let i = 0; i < pieceCount; i += 1) {
+    if (bitfieldHasPiece(bitfield, i)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function buildHandshake(infoHash, peerId, options = {}) {
   const protocol = Buffer.from('BitTorrent protocol', 'utf8');
   const handshake = Buffer.alloc(49 + protocol.length);
@@ -134,6 +158,10 @@ class PeerClient extends EventEmitter {
 
     this.closed = false;
     this.connectedTransport = this.options.transport;
+    this.stageState = {
+      bitfieldSeenEmitted: false,
+      unchokeSeenEmitted: false,
+    };
   }
 
   async connect() {
@@ -153,6 +181,10 @@ class PeerClient extends EventEmitter {
         this.socket = socket;
         this.connectedTransport = 'utp';
         this.bindSocketEvents(socket);
+        this.emit('transport-connected', {
+          peer: this.peer,
+          transport: 'utp',
+        });
         this.sendPeerHandshake();
       } else {
         const socket = net.createConnection({
@@ -166,6 +198,10 @@ class PeerClient extends EventEmitter {
         this.bindSocketEvents(socket);
 
         socket.once('connect', () => {
+          this.emit('transport-connected', {
+            peer: this.peer,
+            transport: 'tcp',
+          });
           this.sendPeerHandshake();
         });
       }
@@ -179,6 +215,9 @@ class PeerClient extends EventEmitter {
   bindSocketEvents(socket) {
     if (typeof socket.setNoDelay === 'function') {
       socket.setNoDelay(true);
+    }
+    if (typeof socket.setKeepAlive === 'function') {
+      socket.setKeepAlive(true, 30 * 1000);
     }
     if (typeof socket.setTimeout === 'function') {
       socket.setTimeout(this.options.timeoutMs);
@@ -206,6 +245,17 @@ class PeerClient extends EventEmitter {
     this.write(buildHandshake(this.options.infoHash, this.options.peerId, {
       enableExtensions: this.options.enableExtensions,
     }));
+  }
+
+  emitBitfieldSeen(source) {
+    if (this.stageState.bitfieldSeenEmitted) return;
+    this.stageState.bitfieldSeenEmitted = true;
+    this.emit('bitfield', {
+      peer: this.peer,
+      source,
+      haveCount: countSetPieces(this.bitfield, this.options.pieceCount),
+      pieceCount: this.options.pieceCount,
+    });
   }
 
   close() {
@@ -467,6 +517,11 @@ class PeerClient extends EventEmitter {
     }
 
     this.handshakeReceived = true;
+    this.emit('bt-handshake', {
+      peer: this.peer,
+      transport: this.connectedTransport,
+      peerSupportsExtensions: this.peerSupportsExtensions,
+    });
     if (this.peerSupportsExtensions) {
       this.sendExtensionHandshake();
     }
@@ -487,7 +542,15 @@ class PeerClient extends EventEmitter {
     }
 
     if (id === 1) {
+      const wasChoked = this.choked;
       this.choked = false;
+      if (wasChoked && !this.stageState.unchokeSeenEmitted) {
+        this.stageState.unchokeSeenEmitted = true;
+        this.emit('unchoke', {
+          peer: this.peer,
+          transport: this.connectedTransport,
+        });
+      }
       const waiters = this.pendingUnchoke.splice(0, this.pendingUnchoke.length);
       for (const waiter of waiters) {
         waiter.resolve();
@@ -500,6 +563,7 @@ class PeerClient extends EventEmitter {
         const index = payload.readUInt32BE(0);
         setBit(this.bitfield, index);
         this.bitfieldSeen = true;
+        this.emitBitfieldSeen('have');
       }
       return;
     }
@@ -508,6 +572,42 @@ class PeerClient extends EventEmitter {
       const len = Math.min(payload.length, this.bitfield.length);
       payload.copy(this.bitfield, 0, 0, len);
       this.bitfieldSeen = true;
+      this.emitBitfieldSeen('bitfield');
+      return;
+    }
+
+    if (id === 14) {
+      setAllBits(this.bitfield, this.options.pieceCount);
+      this.bitfieldSeen = true;
+      this.emitBitfieldSeen('have_all');
+      return;
+    }
+
+    if (id === 15) {
+      this.bitfield.fill(0);
+      this.bitfieldSeen = true;
+      this.emitBitfieldSeen('have_none');
+      return;
+    }
+
+    if (id === 16) {
+      if (payload.length < 12) return;
+      const index = payload.readUInt32BE(0);
+      const begin = payload.readUInt32BE(4);
+      const length = payload.readUInt32BE(8);
+      const key = `${index}:${begin}`;
+      const pending = this.pendingBlocks.get(key);
+      if (!pending) return;
+
+      this.pendingBlocks.delete(key);
+      pending.reject(new Error(`Block rejected ${key} from ${this.peer.ip}:${this.peer.port}`));
+      this.emit('block-rejected', {
+        peer: this.peer,
+        transport: this.connectedTransport,
+        index,
+        begin,
+        length,
+      });
       return;
     }
 
@@ -526,6 +626,13 @@ class PeerClient extends EventEmitter {
         pending.reject(new Error(`Unexpected block length for ${key}: ${block.length}`));
         return;
       }
+      this.emit('block', {
+        peer: this.peer,
+        transport: this.connectedTransport,
+        index,
+        begin,
+        length: block.length,
+      });
       pending.resolve(block);
       return;
     }

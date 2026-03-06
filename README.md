@@ -66,6 +66,7 @@ node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..."
 - `--no-transport-fallback`
 - `--utp-connect-timeout-ms <num>`
 - `--utp-retransmit-ms <num>`
+- `--max-peer-concurrency <num>`
 - `--progress-file <path>`
 - `--timeout-ms <num>`
 - `--block-size <num>`
@@ -96,6 +97,7 @@ UI 详情页新增可见：
 - peers 来源统计（tracker/dht/pex/manual/magnet）
 - peers 地址族统计（ipv4/ipv6）
 - transport 尝试/成功统计
+- peer 阶段日志：`tcp_connected / utp_connected / bt_handshake_ok / bitfield_seen / unchoked / first_block_received / first_piece_verified`
 
 ## 验证（建议完整执行）
 

@@ -207,6 +207,35 @@ async function runOfflineModuleTests(tempRoot, log) {
   assert(bitfieldHasPiece(bitfield, 1) === false, 'bitfield index 1 mismatch');
   assert(bitfieldHasPiece(bitfield, 2) === true, 'bitfield index 2 mismatch');
 
+  const wirePeer = new PeerClient({ ip: '127.0.0.1', port: 6553 }, {
+    pieceCount: 10,
+    infoHash: fakeInfoHash,
+    peerId: fakePeerId,
+    timeoutMs: 3000,
+  });
+  wirePeer.handleMessage(14, Buffer.alloc(0));
+  assert(wirePeer.bitfieldSeen === true, 'have_all should mark bitfield seen');
+  assert(wirePeer.hasPiece(0) === true, 'have_all should mark piece 0 available');
+  assert(wirePeer.hasPiece(9) === true, 'have_all should mark last piece available');
+
+  wirePeer.handleMessage(15, Buffer.alloc(0));
+  assert(wirePeer.hasPiece(0) === false, 'have_none should clear availability');
+  assert(wirePeer.hasPiece(9) === false, 'have_none should clear last piece availability');
+
+  let rejectSeen = false;
+  wirePeer.pendingBlocks.set('2:0', {
+    expectedLength: 16,
+    resolve: () => {},
+    reject: () => { rejectSeen = true; },
+  });
+  const rejectPayload = Buffer.alloc(12);
+  rejectPayload.writeUInt32BE(2, 0);
+  rejectPayload.writeUInt32BE(0, 4);
+  rejectPayload.writeUInt32BE(16, 8);
+  wirePeer.handleMessage(16, rejectPayload);
+  assert(rejectSeen === true, 'request reject should fail pending block');
+  assert(wirePeer.pendingBlocks.has('2:0') === false, 'rejected block should be removed from pending map');
+
   // 3) synthetic torrent build + parse
   const content = Buffer.from('OpenClaw synthetic BitTorrent payload for local test only.', 'utf8');
   const pieceLength = 16;
