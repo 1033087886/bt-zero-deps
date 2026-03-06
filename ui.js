@@ -189,7 +189,9 @@ async function serveStatic(uiDir, reqPath, res) {
   res.writeHead(200, {
     'Content-Type': mimeType(directFile),
     'Content-Length': stat.size,
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-store, max-age=0',
+    'Pragma': 'no-cache',
+    'Expires': '0',
   });
   stream.pipe(res);
 }
