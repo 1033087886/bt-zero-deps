@@ -224,6 +224,26 @@ function prioritizePeersByFamily(peers, preferIpv6) {
   return [...preferred, ...fallback];
 }
 
+function parseUdpAnnouncePeers(compact, tracker = {}) {
+  const isIpv6Tracker = tracker.family === 'ipv6' || tracker.socketType === 'udp6';
+  const commonOptions = {
+    source: 'tracker',
+    transports: ['tcp', 'utp'],
+  };
+
+  if (isIpv6Tracker) {
+    return parseCompactPeers6(compact, {
+      ...commonOptions,
+      family: 'ipv6',
+    });
+  }
+
+  return parseCompactPeers(compact, {
+    ...commonOptions,
+    family: 'ipv4',
+  });
+}
+
 function buildHttpAnnounceURL(trackerURL, params) {
   const base = new URL(trackerURL);
   const numwant = Number.isInteger(params.numwant) && params.numwant > 0
@@ -492,11 +512,7 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000, options = {}) {
     }
 
     const interval = announceResp.readUInt32BE(8);
-    const peers = parseCompactPeers(announceResp.subarray(20), {
-      family: 'ipv4',
-      source: 'tracker',
-      transports: ['tcp', 'utp'],
-    });
+    const peers = parseUdpAnnouncePeers(announceResp.subarray(20), tracker);
 
     const prioritized = prioritizePeersByFamily(peers, options.preferIpv6 === true);
     return {
@@ -557,6 +573,7 @@ module.exports = {
   announceUdp,
   parseCompactPeers,
   parseCompactPeers6,
+  parseUdpAnnouncePeers,
   normalizePeerList,
   dedupePeers,
 };

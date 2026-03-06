@@ -40,6 +40,7 @@
 - peer 地址解析与表示支持 IPv6（含 `[ipv6]:port`）。
 - tracker HTTP `peers6` 可解析并进入 peer 列表。
 - tracker announce 支持 IPv6 优先偏置（`--prefer-ipv6`），并在 UDP tracker 域名场景下优先解析 AAAA。
+- UDP tracker announce 响应会按连接地址族解析 compact peers（IPv4: 6-byte，IPv6: 18-byte）。
 - PEX `added6` 可解析并进入 peer 列表。
 - 与 peer 建连支持 IPv6（TCP/uTP outbound）。
 - 下载阶段调度可在 IPv4 表现差时自动偏向 IPv6（且可被 `--prefer-ipv6` 强制启用）。
@@ -48,7 +49,7 @@
 
 - DHT 仍是 **IPv4 主路径**：当前查询 socket 为 UDP/IPv4，未实现完整 IPv6 DHT 路由/查询栈。
   - 代码可解析 `values6`（若上游返回），但这不等价于完整 IPv6 DHT 实现。
-- UDP tracker 仍未实现完整 BEP15 IPv6 peers 扩展返回格式（本轮主要增强的是 IPv6 域名解析与连接偏置）。
+- UDP tracker 尚未实现同一请求内混合地址族 peers 的扩展协商（当前按 tracker 连接地址族解析返回 peers）。
 - uTP 为可用工程实现（可承载实际 peer wire），但不是完整主流客户端级拥塞控制/性能调优实现。
 
 ## 入口 1：`server.js`

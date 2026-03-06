@@ -10,7 +10,13 @@ const crypto = require('crypto');
 
 const { encode, decode, decodePrefixNode } = require('./bencode');
 const { parseTorrentFile } = require('./torrent');
-const { announceTrackers, parseCompactPeers, parseCompactPeers6, dedupePeers } = require('./tracker');
+const {
+  announceTrackers,
+  parseCompactPeers,
+  parseCompactPeers6,
+  parseUdpAnnouncePeers,
+  dedupePeers,
+} = require('./tracker');
 const { PeerClient, buildHandshake, bitfieldHasPiece } = require('./peer');
 const { TorrentStorage } = require('./storage');
 const { ProgressStore } = require('./progress');
@@ -170,6 +176,20 @@ async function runOfflineModuleTests(tempRoot, log) {
   const parsedPeers6 = parseCompactPeers6(compact6);
   assert(parsedPeers6.length === 2, 'compact peer6 parse length mismatch');
   assert(parsedPeers6[0].family === 'ipv6', 'compact peer6 family mismatch');
+
+  const compact6UdpOnly = makeCompactPeer6('2001:b011:1::1', 7003);
+  const wrongV4View = parseCompactPeers(compact6UdpOnly);
+  assert(
+    wrongV4View.some((peer) => peer.ip === '32.1.176.17'),
+    'sanity check failed: IPv6 payload should look like fake IPv4 when misparsed as v4'
+  );
+  const parsedUdpPeers6 = parseUdpAnnouncePeers(compact6UdpOnly, {
+    family: 'ipv6',
+    socketType: 'udp6',
+  });
+  assert(parsedUdpPeers6.length === 1, 'udp announce ipv6 parse length mismatch');
+  assert(parsedUdpPeers6[0].family === 'ipv6', 'udp announce ipv6 family mismatch');
+  assert(parsedUdpPeers6[0].ip === '2001:b011:1::1', 'udp announce ipv6 address mismatch');
 
   const parsedPeerHintV4 = parsePeerEndpoint('127.0.0.1:6881');
   assert(parsedPeerHintV4 && parsedPeerHintV4.family === 'ipv4', 'peer endpoint IPv4 parse mismatch');

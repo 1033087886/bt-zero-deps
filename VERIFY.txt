@@ -55,3 +55,21 @@ Environment notes:
 - Current sandbox does not expose usable IPv6 loopback listener (`::1`) for runtime verification.
 - Current sandbox also blocks outbound internet access (DNS/connect), so public tracker/DHT live tests cannot run here.
 - In normal local environment (non-sandbox), rerun `node bt.js --self-test` to exercise full optional TCP/uTP/IPv6 local integrations.
+
+4) UDP tracker IPv6 compact peers parse regression check (single-point fix)
+   Commands:
+   node --check bt/tracker.js
+   node --check bt/selftest.js
+   node bt.js --self-test
+
+   Key assertion coverage added in offline self-test:
+   - Build IPv6 compact peer `2001:b011:1::1:7003` (18-byte tuple).
+   - Sanity-check old wrong parser path (`parseCompactPeers`) can misread it into fake IPv4 `32.1.176.17`.
+   - Verify UDP announce parser now selects IPv6 path (`parseUdpAnnouncePeers` with `family=ipv6/socketType=udp6`) and returns `2001:b011:1::1` with `family=ipv6`.
+
+   Output:
+   syntax-ok
+   [self-test] offline module checks passed
+   [self-test] all checks passed
+
+   Result: PASS
