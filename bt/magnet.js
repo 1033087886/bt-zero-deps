@@ -1,5 +1,7 @@
 'use strict';
 
+const { parsePeerEndpoint } = require('./peer_utils');
+
 function decodeBase32(input) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
   const cleaned = String(input || '').toUpperCase().replace(/=+$/g, '');
@@ -29,20 +31,10 @@ function decodeBase32(input) {
 }
 
 function parsePeerHint(raw) {
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim();
-  const sep = text.lastIndexOf(':');
-  if (sep <= 0 || sep === text.length - 1) return null;
-
-  const host = text.slice(0, sep);
-  const port = Number(text.slice(sep + 1));
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
-  if (!host) return null;
-
-  return {
-    ip: host,
-    port,
-  };
+  return parsePeerEndpoint(raw, {
+    source: 'magnet',
+    transports: ['tcp', 'utp'],
+  });
 }
 
 function parseInfoHash(xtValues) {

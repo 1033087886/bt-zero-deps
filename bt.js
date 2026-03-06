@@ -5,9 +5,10 @@ const path = require('path');
 
 const { runSelfTest } = require('./bt/selftest');
 const { downloadTorrent, formatBytes, generatePeerId } = require('./bt/engine');
+const { parsePeerEndpoint } = require('./bt/peer_utils');
 
 function printUsage() {
-  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>          Path to .torrent file\n  --magnet <uri>            Magnet URI (supports btih + tr)\n  --out <dir>               Output directory (default: ./downloads)\n  --port <num>              Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>          Add direct peer (repeatable)\n  --progress-file <path>    Override progress file path\n  --timeout-ms <num>        Peer/tracker timeout ms (default: 10000)\n  --block-size <num>        Request block size bytes (default: 16384)\n  --max-rounds <num>        Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>   DHT query cap (default: 40)\n  --max-dht-peers <num>     DHT peer cap (default: 200)\n  --max-utp-probes <num>    uTP connectivity probe cap (default: 20)\n  --no-dht                  Disable DHT peer discovery\n  --no-pex                  Disable PEX peer discovery\n  --no-utp-probe            Disable uTP connectivity probing\n  --no-resume               Ignore existing progress file\n  --self-test               Run local synthetic self-test and exit\n  --help                    Show this help\n`);
+  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>          Path to .torrent file\n  --magnet <uri>            Magnet URI (supports btih + tr)\n  --out <dir>               Output directory (default: ./downloads)\n  --port <num>              Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>          Add direct peer (repeatable)\n  --transport <mode>        utp-preferred|auto|tcp|utp (default: utp-preferred)\n  --no-transport-fallback   Disable per-peer transport fallback\n  --utp-connect-timeout-ms  uTP connect timeout (default: 2500)\n  --utp-retransmit-ms       uTP retransmit timeout (default: 900)\n  --progress-file <path>    Override progress file path\n  --timeout-ms <num>        Peer/tracker timeout ms (default: 10000)\n  --block-size <num>        Request block size bytes (default: 16384)\n  --max-rounds <num>        Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>   DHT query cap (default: 40)\n  --max-dht-peers <num>     DHT peer cap (default: 200)\n  --max-utp-probes <num>    uTP connectivity probe cap (default: 20)\n  --no-dht                  Disable DHT peer discovery\n  --no-pex                  Disable PEX peer discovery\n  --no-utp-probe            Disable uTP connectivity probing\n  --no-resume               Ignore existing progress file\n  --self-test               Run local synthetic self-test and exit\n  --help                    Show this help\n`);
 }
 
 function parseIntStrict(value, fieldName) {
@@ -27,17 +28,14 @@ function parsePositiveInt(value, fieldName) {
 }
 
 function parsePeerSpec(input) {
-  const index = input.lastIndexOf(':');
-  if (index <= 0 || index === input.length - 1) {
-    throw new Error(`Invalid peer format: ${input} (expected ip:port)`);
+  const parsed = parsePeerEndpoint(input, {
+    source: 'manual',
+    transports: ['tcp', 'utp'],
+  });
+  if (!parsed) {
+    throw new Error(`Invalid peer format: ${input} (expected ip:port or [ipv6]:port)`);
   }
-
-  const ip = input.slice(0, index);
-  const port = parsePositiveInt(input.slice(index + 1), 'peer port');
-  if (port > 65535) {
-    throw new Error(`Invalid peer port: ${port}`);
-  }
-  return { ip, port };
+  return parsed;
 }
 
 function parseArgs(argv) {
@@ -50,6 +48,10 @@ function parseArgs(argv) {
     maxDhtQueries: 40,
     maxDhtPeers: 200,
     maxUtpProbes: 20,
+    transportMode: 'utp-preferred',
+    allowTransportFallback: true,
+    utpConnectTimeoutMs: 2500,
+    utpRetransmitTimeoutMs: 900,
     enableDht: true,
     enablePex: true,
     enableUtpProbe: true,
@@ -83,6 +85,10 @@ function parseArgs(argv) {
     }
     if (arg === '--no-utp-probe') {
       args.enableUtpProbe = false;
+      continue;
+    }
+    if (arg === '--no-transport-fallback') {
+      args.allowTransportFallback = false;
       continue;
     }
 
@@ -202,11 +208,43 @@ function parseArgs(argv) {
       continue;
     }
 
+    if (arg === '--transport') {
+      args.transportMode = String(takeValue() || '').trim().toLowerCase();
+      continue;
+    }
+    if (arg.startsWith('--transport=')) {
+      args.transportMode = String(arg.slice('--transport='.length) || '').trim().toLowerCase();
+      continue;
+    }
+
+    if (arg === '--utp-connect-timeout-ms') {
+      args.utpConnectTimeoutMs = parsePositiveInt(takeValue(), 'utp-connect-timeout-ms');
+      continue;
+    }
+    if (arg.startsWith('--utp-connect-timeout-ms=')) {
+      args.utpConnectTimeoutMs = parsePositiveInt(arg.slice('--utp-connect-timeout-ms='.length), 'utp-connect-timeout-ms');
+      continue;
+    }
+
+    if (arg === '--utp-retransmit-ms') {
+      args.utpRetransmitTimeoutMs = parsePositiveInt(takeValue(), 'utp-retransmit-ms');
+      continue;
+    }
+    if (arg.startsWith('--utp-retransmit-ms=')) {
+      args.utpRetransmitTimeoutMs = parsePositiveInt(arg.slice('--utp-retransmit-ms='.length), 'utp-retransmit-ms');
+      continue;
+    }
+
     throw new Error(`Unknown argument: ${arg}`);
   }
 
   if (args.port > 65535) {
     throw new Error(`Invalid port: ${args.port}`);
+  }
+
+  const validTransportModes = new Set(['utp-preferred', 'auto', 'tcp', 'utp']);
+  if (!validTransportModes.has(args.transportMode)) {
+    throw new Error(`Invalid --transport mode: ${args.transportMode}`);
   }
 
   return args;
@@ -226,7 +264,8 @@ function createStatusPrinter() {
     if (status.phase === 'metadata') {
       line = `Metadata: infohash ${status.infoHashHex} peers ${status.peersKnown}`;
     } else if (status.phase === 'downloading' || status.phase === 'verifying') {
-      line = `Progress ${status.percent.toFixed(2)}% ${formatBytes(status.visibleDone)}/${formatBytes(status.totalLength)} Speed ${formatBytes(status.speedBytes)}/s pieces ${status.completedPieces}/${status.pieceCount} peers ${status.peersSucceeded}/${status.peersTried}`;
+      const transport = status.currentTransport || '-';
+      line = `Progress ${status.percent.toFixed(2)}% ${formatBytes(status.visibleDone)}/${formatBytes(status.totalLength)} Speed ${formatBytes(status.speedBytes)}/s pieces ${status.completedPieces}/${status.pieceCount} peers ${status.peersSucceeded}/${status.peersTried} transport ${transport}`;
     } else if (status.phase === 'completed') {
       line = 'Completed';
     } else if (status.phase === 'stopped') {
@@ -280,6 +319,10 @@ async function runCliDownload(args) {
       maxDhtQueries: args.maxDhtQueries,
       maxDhtPeers: args.maxDhtPeers,
       maxUtpProbes: args.maxUtpProbes,
+      transportMode: args.transportMode,
+      allowTransportFallback: args.allowTransportFallback,
+      utpConnectTimeoutMs: args.utpConnectTimeoutMs,
+      utpRetransmitTimeoutMs: args.utpRetransmitTimeoutMs,
       enableDht: args.enableDht,
       enablePex: args.enablePex,
       enableUtpProbe: args.enableUtpProbe,

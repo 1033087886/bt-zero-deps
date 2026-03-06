@@ -4,7 +4,13 @@ const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
 const { URL } = require('url');
+
 const { decode } = require('./bencode');
+const {
+  detectIpFamily,
+  normalizePeer,
+  dedupeNormalizedPeers,
+} = require('./peer_utils');
 
 function percentEncodeBinary(buffer) {
   let out = '';
@@ -14,39 +20,156 @@ function percentEncodeBinary(buffer) {
   return out;
 }
 
-function parseCompactPeers(compact) {
+function formatIPv6FromBuffer(buffer, offset = 0) {
+  const groups = [];
+  for (let i = 0; i < 8; i += 1) {
+    groups.push(buffer.readUInt16BE(offset + i * 2));
+  }
+
+  // RFC 5952 style shortest zero run compression.
+  let bestStart = -1;
+  let bestLength = 0;
+  let runStart = -1;
+
+  for (let i = 0; i <= groups.length; i += 1) {
+    const value = i < groups.length ? groups[i] : -1;
+    if (value === 0) {
+      if (runStart === -1) runStart = i;
+      continue;
+    }
+
+    if (runStart !== -1) {
+      const length = i - runStart;
+      if (length > bestLength && length > 1) {
+        bestStart = runStart;
+        bestLength = length;
+      }
+      runStart = -1;
+    }
+  }
+
+  if (bestStart !== -1) {
+    const left = groups.slice(0, bestStart).map((value) => value.toString(16)).join(':');
+    const right = groups.slice(bestStart + bestLength).map((value) => value.toString(16)).join(':');
+    if (!left && !right) return '::';
+    if (!left) return `::${right}`;
+    if (!right) return `${left}::`;
+    return `${left}::${right}`;
+  }
+
+  return groups.map((value) => value.toString(16)).join(':');
+}
+
+function transportsFromPexFlag(flagByte, fallback) {
+  const base = Array.isArray(fallback) && fallback.length > 0 ? fallback : ['tcp', 'utp'];
+  if ((flagByte & 0x04) !== 0) {
+    return ['utp', ...base.filter((item) => item !== 'utp')];
+  }
+  return base;
+}
+
+function buildPeerRecord(ip, port, options = {}, index = 0) {
+  const peerInput = {
+    ip,
+    port,
+    family: options.family,
+    source: options.source,
+    transports: options.transports,
+  };
+
+  if (Buffer.isBuffer(options.flags) && index < options.flags.length) {
+    peerInput.transports = transportsFromPexFlag(options.flags[index], options.transports);
+    peerInput.pexFlags = options.flags[index];
+  }
+
+  return normalizePeer(peerInput, {
+    family: options.family,
+    source: options.source,
+    transports: options.transports || ['tcp', 'utp'],
+  });
+}
+
+function parseCompactPeers(compact, options = {}) {
   if (!Buffer.isBuffer(compact)) return [];
+
   const peers = [];
   for (let i = 0; i + 6 <= compact.length; i += 6) {
     const ip = `${compact[i]}.${compact[i + 1]}.${compact[i + 2]}.${compact[i + 3]}`;
     const port = compact.readUInt16BE(i + 4);
-    peers.push({ ip, port });
+    const peer = buildPeerRecord(ip, port, options, i / 6);
+    if (peer) peers.push(peer);
   }
+
   return peers;
 }
 
-function normalizePeerList(value) {
+function parseCompactPeers6(compact, options = {}) {
+  if (!Buffer.isBuffer(compact)) return [];
+
+  const peers = [];
+  for (let i = 0; i + 18 <= compact.length; i += 18) {
+    const ip = formatIPv6FromBuffer(compact, i);
+    const port = compact.readUInt16BE(i + 16);
+    const peer = buildPeerRecord(ip, port, {
+      ...options,
+      family: 'ipv6',
+    }, i / 18);
+    if (peer) peers.push(peer);
+  }
+
+  return peers;
+}
+
+function normalizePeerList(value, options = {}) {
   if (!value) return [];
+
   if (Buffer.isBuffer(value)) {
-    return parseCompactPeers(value);
+    if (options.family === 'ipv6') {
+      return parseCompactPeers6(value, options);
+    }
+
+    if (options.family === 'ipv4') {
+      return parseCompactPeers(value, options);
+    }
+
+    // For DHT values we may receive either 6-byte or 18-byte tuples.
+    if (value.length % 18 === 0 && value.length % 6 !== 0) {
+      return parseCompactPeers6(value, options);
+    }
+
+    const ipv4 = parseCompactPeers(value, options);
+    if (ipv4.length > 0 || value.length % 18 !== 0) {
+      return ipv4;
+    }
+    return parseCompactPeers6(value, options);
   }
 
   if (Array.isArray(value)) {
     const peers = [];
     for (const item of value) {
       if (!item || typeof item !== 'object') continue;
-      const ipValue = item.ip;
+
+      const ipValue = item.ip || item.host || item['ip6'];
       const portValue = item.port;
 
-      let ip;
+      let ip = '';
       if (Buffer.isBuffer(ipValue)) ip = ipValue.toString('utf8');
       else if (typeof ipValue === 'string') ip = ipValue;
       else continue;
 
-      if (typeof portValue !== 'number' || !Number.isInteger(portValue) || portValue <= 0) {
-        continue;
-      }
-      peers.push({ ip, port: portValue });
+      const peer = normalizePeer({
+        ip,
+        port: portValue,
+        source: options.source,
+        family: options.family,
+        transports: options.transports,
+      }, {
+        source: options.source,
+        family: options.family,
+        transports: options.transports || ['tcp', 'utp'],
+      });
+
+      if (peer) peers.push(peer);
     }
     return peers;
   }
@@ -55,16 +178,9 @@ function normalizePeerList(value) {
 }
 
 function dedupePeers(peers) {
-  const seen = new Set();
-  const output = [];
-  for (const peer of peers) {
-    if (!peer || !peer.ip || !peer.port) continue;
-    const key = `${peer.ip}:${peer.port}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    output.push(peer);
-  }
-  return output;
+  return dedupeNormalizedPeers(peers, {
+    transports: ['tcp', 'utp'],
+  });
 }
 
 function buildHttpAnnounceURL(trackerURL, params) {
@@ -129,9 +245,21 @@ async function announceHttp(trackerURL, params, timeoutMs = 8000) {
     throw new Error(`HTTP tracker failure: ${fail}`);
   }
 
+  const peersV4 = normalizePeerList(response.peers, {
+    family: 'ipv4',
+    source: 'tracker',
+    transports: ['tcp', 'utp'],
+  });
+
+  const peersV6 = normalizePeerList(response.peers6, {
+    family: 'ipv6',
+    source: 'tracker',
+    transports: ['tcp', 'utp'],
+  });
+
   return {
     interval: typeof response.interval === 'number' ? response.interval : 0,
-    peers: normalizePeerList(response.peers),
+    peers: dedupePeers([...peersV4, ...peersV6]),
   };
 }
 
@@ -180,7 +308,7 @@ function sendUdpAndReceive(socket, message, port, host, timeoutMs) {
   });
 }
 
-async function announceUdp(trackerURL, params, timeoutMs = 8000) {
+function parseUdpTrackerAddress(trackerURL) {
   const parsed = new URL(trackerURL);
   const host = parsed.hostname;
   const port = Number(parsed.port || 80);
@@ -189,7 +317,37 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     throw new Error(`Invalid UDP tracker URL: ${trackerURL}`);
   }
 
-  const socket = dgram.createSocket('udp4');
+  const family = detectIpFamily(host);
+  const socketType = family === 'ipv6' ? 'udp6' : 'udp4';
+  const bindHost = family === 'ipv6' ? '::' : '0.0.0.0';
+
+  return {
+    host,
+    port,
+    family,
+    socketType,
+    bindHost,
+  };
+}
+
+async function announceUdp(trackerURL, params, timeoutMs = 8000) {
+  const tracker = parseUdpTrackerAddress(trackerURL);
+  const socket = dgram.createSocket(tracker.socketType);
+
+  await new Promise((resolve, reject) => {
+    const onListening = () => {
+      socket.off('error', onError);
+      resolve();
+    };
+    const onError = (err) => {
+      socket.off('listening', onListening);
+      reject(err);
+    };
+
+    socket.once('listening', onListening);
+    socket.once('error', onError);
+    socket.bind(0, tracker.bindHost);
+  });
 
   try {
     const connectTx = (Math.random() * 0xffffffff) >>> 0;
@@ -199,7 +357,7 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     connectReq.writeUInt32BE(0, 8);
     connectReq.writeUInt32BE(connectTx, 12);
 
-    const connectResp = await sendUdpAndReceive(socket, connectReq, port, host, timeoutMs);
+    const connectResp = await sendUdpAndReceive(socket, connectReq, tracker.port, tracker.host, timeoutMs);
     if (connectResp.length < 16) {
       throw new Error('Short UDP connect response');
     }
@@ -228,7 +386,7 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     announceReq.writeInt32BE(-1, 92); // num_want
     announceReq.writeUInt16BE(params.port, 96);
 
-    const announceResp = await sendUdpAndReceive(socket, announceReq, port, host, timeoutMs);
+    const announceResp = await sendUdpAndReceive(socket, announceReq, tracker.port, tracker.host, timeoutMs);
     if (announceResp.length < 20) {
       throw new Error('Short UDP announce response');
     }
@@ -240,7 +398,11 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     }
 
     const interval = announceResp.readUInt32BE(8);
-    const peers = parseCompactPeers(announceResp.subarray(20));
+    const peers = parseCompactPeers(announceResp.subarray(20), {
+      family: 'ipv4',
+      source: 'tracker',
+      transports: ['tcp', 'utp'],
+    });
 
     return {
       interval,
@@ -268,6 +430,7 @@ async function announceTrackers(trackers, params, timeoutMs = 8000) {
 
   for (const trackerURL of trackers) {
     try {
+      // eslint-disable-next-line no-await-in-loop
       const result = await announceTracker(trackerURL, params, timeoutMs);
       allPeers.push(...result.peers);
       results.push({
@@ -297,5 +460,7 @@ module.exports = {
   announceHttp,
   announceUdp,
   parseCompactPeers,
+  parseCompactPeers6,
+  normalizePeerList,
   dedupePeers,
 };

@@ -1,6 +1,6 @@
 Verification log (2026-03-06)
 
-1) Syntax checks
+1) Full syntax checks
    Commands:
    node --check server.js
    node --check ui.js
@@ -8,60 +8,32 @@ Verification log (2026-03-06)
    for f in bt/*.js; do node --check "$f"; done
    node --check ui/app.js
 
+   Output:
+   syntax-ok
+
    Result: PASS (all exit code 0)
 
-2) Local self-test (synthetic payload only)
+2) Enhanced self-test (offline + optional local integrations)
    Command:
    node bt.js --self-test
 
    Output:
    [self-test] offline module checks passed
    [self-test] network integration skipped: sandbox does not allow local listen/bind
+   [self-test] uTP integration skipped: sandbox does not allow local listen/bind
+   [self-test] IPv6 loopback skipped: environment does not expose usable ::1 listener
    [self-test] all checks passed
 
    Result: PASS (exit code 0)
 
-3) Offline protocol smoke checks (magnet/DHT/uTP parser)
-   Command:
-   node - <<'EOF_JS'
-   'use strict';
-   const assert = require('assert');
-   const { parseMagnetURI } = require('./bt/magnet');
-   const { parseNodesCompact } = require('./bt/dht');
-   const { buildPacket, parsePacket } = require('./bt/utp');
-   const magnet = parseMagnetURI('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.example.com:80/announce');
-   assert.strictEqual(magnet.infoHashHex, '0123456789abcdef0123456789abcdef01234567');
-   const packet = buildPacket(4, 100, 7, 0);
-   const parsed = parsePacket(packet);
-   assert.strictEqual(parsed.type, 4);
-   const nodes = Buffer.alloc(26);
-   nodes[20] = 1; nodes[21] = 2; nodes[22] = 3; nodes[23] = 4;
-   nodes.writeUInt16BE(6881, 24);
-   const parsedNodes = parseNodesCompact(nodes);
-   assert.strictEqual(parsedNodes[0].host, '1.2.3.4');
-   console.log('offline protocol checks ok');
-   EOF_JS
+Coverage included by self-test:
+- Offline parser/protocol checks, including compact peers, compact peers6, peer endpoint IPv4/IPv6 parsing.
+- Synthetic uTP packet encode/decode checks.
+- Optional synthetic TCP integration (tracker + peer wire).
+- Optional synthetic uTP data-channel integration (peer wire over uTP).
+- Optional IPv6 loopback local check.
 
-   Output:
-   offline protocol checks ok
-
-   Result: PASS (exit code 0)
-
-4) Web UI entry usage check
-   Command:
-   node ui.js --help
-
-   Result: PASS (exit code 0)
-
-5) Web UI bind behavior under sandbox restriction
-   Command:
-   node ui.js --port 3031
-
-   Output:
-   Unable to listen on 127.0.0.1:3031: EPERM. Environment may block local bind/listen.
-
-   Result: Expected failure in sandbox (exit code 1)
-
-Notes:
-- This sandbox denies local listen/bind (`EPERM`), so full tracker/peer/UI runtime networking cannot be fully exercised here.
-- In a normal local environment, the same commands should allow real local UI serving and full network integration paths.
+Environment notes:
+- Current sandbox blocks local listen/bind (`EPERM`), so optional local socket integrations are automatically skipped with explicit reasons.
+- Current sandbox does not expose usable IPv6 loopback listener (`::1`) for runtime verification.
+- In normal local environment (non-sandbox), rerun `node bt.js --self-test` to exercise full optional TCP/uTP/IPv6 local integrations.

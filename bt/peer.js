@@ -4,7 +4,9 @@ const net = require('net');
 const { EventEmitter } = require('events');
 
 const { encode, decode, decodePrefixNode } = require('./bencode');
-const { parseCompactPeers } = require('./tracker');
+const { parseCompactPeers, parseCompactPeers6 } = require('./tracker');
+const { createUtpConnection } = require('./utp');
+const { normalizePeer } = require('./peer_utils');
 
 function bitfieldHasPiece(bitfield, index) {
   const byteIndex = Math.floor(index / 8);
@@ -65,17 +67,42 @@ function normalizeExtensionMap(raw) {
   return output;
 }
 
+function formatPeerLabel(peer) {
+  const ip = peer && typeof peer.ip === 'string' ? peer.ip : '';
+  const port = peer && Number.isInteger(peer.port) ? peer.port : 0;
+  if (ip.includes(':')) {
+    return `[${ip}]:${port}`;
+  }
+  return `${ip}:${port}`;
+}
+
 class PeerClient extends EventEmitter {
   constructor(peer, options) {
     super();
 
-    this.peer = peer;
+    const normalizedPeer = normalizePeer(peer, {
+      transports: ['tcp', 'utp'],
+    });
+    if (!normalizedPeer) {
+      throw new Error('Invalid peer object');
+    }
+
+    this.peer = normalizedPeer;
+    const requestedTransport = typeof options.transport === 'string' ? options.transport.toLowerCase() : 'tcp';
+
     this.options = {
       pieceCount: Number.isInteger(options.pieceCount) && options.pieceCount > 0 ? options.pieceCount : 1,
       infoHash: options.infoHash,
       peerId: options.peerId,
       timeoutMs: options.timeoutMs || 10000,
       enableExtensions: options.enableExtensions !== false,
+      transport: requestedTransport === 'utp' ? 'utp' : 'tcp',
+      utpConnectTimeoutMs: Number.isInteger(options.utpConnectTimeoutMs) && options.utpConnectTimeoutMs > 0
+        ? options.utpConnectTimeoutMs
+        : Math.min(3000, options.timeoutMs || 10000),
+      utpRetransmitTimeoutMs: Number.isInteger(options.utpRetransmitTimeoutMs) && options.utpRetransmitTimeoutMs > 0
+        ? options.utpRetransmitTimeoutMs
+        : 900,
       clientExtensions: options.clientExtensions || {
         ut_metadata: 2,
         ut_pex: 1,
@@ -106,6 +133,7 @@ class PeerClient extends EventEmitter {
     this.connectReject = null;
 
     this.closed = false;
+    this.connectedTransport = this.options.transport;
   }
 
   async connect() {
@@ -114,41 +142,70 @@ class PeerClient extends EventEmitter {
     this.connectPromise = new Promise((resolve, reject) => {
       this.connectResolve = resolve;
       this.connectReject = reject;
-
-      const socket = net.createConnection({
-        host: this.peer.ip,
-        port: this.peer.port,
-      });
-
-      this.socket = socket;
-      socket.setNoDelay(true);
-      socket.setTimeout(this.options.timeoutMs);
-
-      socket.on('connect', () => {
-        socket.write(buildHandshake(this.options.infoHash, this.options.peerId, {
-          enableExtensions: this.options.enableExtensions,
-        }));
-      });
-
-      socket.on('data', (chunk) => {
-        this.onData(chunk);
-      });
-
-      socket.on('timeout', () => {
-        this.fail(new Error(`Peer timeout ${this.peer.ip}:${this.peer.port}`));
-      });
-
-      socket.on('error', (err) => {
-        this.fail(err);
-      });
-
-      socket.on('close', () => {
-        this.closed = true;
-        this.rejectAllPending(new Error(`Peer disconnected ${this.peer.ip}:${this.peer.port}`));
-      });
     });
 
+    try {
+      if (this.options.transport === 'utp') {
+        const socket = await createUtpConnection(this.peer, {
+          connectTimeoutMs: this.options.utpConnectTimeoutMs,
+          retransmitTimeoutMs: this.options.utpRetransmitTimeoutMs,
+        });
+        this.socket = socket;
+        this.connectedTransport = 'utp';
+        this.bindSocketEvents(socket);
+        this.sendPeerHandshake();
+      } else {
+        const socket = net.createConnection({
+          host: this.peer.ip,
+          port: this.peer.port,
+          family: this.peer.family === 'ipv6' ? 6 : (this.peer.family === 'ipv4' ? 4 : undefined),
+        });
+
+        this.socket = socket;
+        this.connectedTransport = 'tcp';
+        this.bindSocketEvents(socket);
+
+        socket.once('connect', () => {
+          this.sendPeerHandshake();
+        });
+      }
+    } catch (err) {
+      this.fail(err);
+    }
+
     return this.connectPromise;
+  }
+
+  bindSocketEvents(socket) {
+    if (typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
+    if (typeof socket.setTimeout === 'function') {
+      socket.setTimeout(this.options.timeoutMs);
+    }
+
+    socket.on('data', (chunk) => {
+      this.onData(chunk);
+    });
+
+    socket.on('timeout', () => {
+      this.fail(new Error(`Peer timeout ${formatPeerLabel(this.peer)}`));
+    });
+
+    socket.on('error', (err) => {
+      this.fail(err);
+    });
+
+    socket.on('close', () => {
+      this.closed = true;
+      this.rejectAllPending(new Error(`Peer disconnected ${formatPeerLabel(this.peer)}`));
+    });
+  }
+
+  sendPeerHandshake() {
+    this.write(buildHandshake(this.options.infoHash, this.options.peerId, {
+      enableExtensions: this.options.enableExtensions,
+    }));
   }
 
   close() {
@@ -156,7 +213,7 @@ class PeerClient extends EventEmitter {
       this.socket.destroy();
     }
     this.closed = true;
-    this.rejectAllPending(new Error(`Peer closed ${this.peer.ip}:${this.peer.port}`));
+    this.rejectAllPending(new Error(`Peer closed ${formatPeerLabel(this.peer)}`));
   }
 
   hasPiece(index) {
@@ -173,7 +230,7 @@ class PeerClient extends EventEmitter {
 
   write(buffer) {
     if (!this.socket || this.closed) {
-      throw new Error(`Peer socket unavailable: ${this.peer.ip}:${this.peer.port}`);
+      throw new Error(`Peer socket unavailable: ${formatPeerLabel(this.peer)}`);
     }
     this.socket.write(buffer);
   }
@@ -593,7 +650,21 @@ class PeerClient extends EventEmitter {
 
     if (!data || typeof data !== 'object' || Array.isArray(data)) return;
 
-    const peers = parseCompactPeers(data.added);
+    const peers = [
+      ...parseCompactPeers(data.added, {
+        source: 'pex',
+        family: 'ipv4',
+        flags: data['added.f'],
+        transports: ['tcp', 'utp'],
+      }),
+      ...parseCompactPeers6(data.added6, {
+        source: 'pex',
+        family: 'ipv6',
+        flags: data['added6.f'],
+        transports: ['tcp', 'utp'],
+      }),
+    ];
+
     if (peers.length > 0) {
       this.emit('pex', peers);
     }

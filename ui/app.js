@@ -59,6 +59,28 @@
     return String(stateText || 'idle');
   }
 
+  function formatCounts(input) {
+    if (!input || typeof input !== 'object') return '-';
+    const entries = Object.entries(input)
+      .filter((entry) => Number(entry[1]) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]));
+    if (entries.length === 0) return '-';
+    return entries.map((entry) => `${entry[0]}:${entry[1]}`).join(', ');
+  }
+
+  function formatPeer(peer) {
+    if (!peer || typeof peer !== 'object') return '-';
+    const ip = String(peer.ip || '');
+    const port = Number(peer.port || 0);
+    if (!ip || !port) return '-';
+
+    const address = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
+    const source = peer.source ? ` src=${peer.source}` : '';
+    const family = peer.family ? ` fam=${peer.family}` : '';
+    const transport = peer.transport ? ` tr=${peer.transport}` : '';
+    return `${address}${source}${family}${transport}`;
+  }
+
   async function apiFetch(path, options) {
     const response = await fetch(path, options);
     let payload = {};
@@ -178,6 +200,14 @@
       metricCard('Pieces', `${status.completedPieces || 0} / ${status.pieceCount || 0}`),
       metricCard('Downloaded', `${formatBytes(status.visibleDone || 0)} / ${formatBytes(status.totalLength || 0)}`),
       metricCard('uTP Reachable', `${status.utpReachable || 0} / ${status.utpProbed || 0}`),
+      metricCard('Mode', status.transportMode || '-'),
+      metricCard('Current Transport', status.currentTransport || '-'),
+      metricCard('Current Peer', formatPeer(status.currentPeer)),
+      metricCard('Last Success', formatPeer(status.lastSuccessfulPeer)),
+      metricCard('Known Sources', formatCounts(status.peerInventoryBySource)),
+      metricCard('Known Families', formatCounts(status.peerInventoryByFamily)),
+      metricCard('Transport Attempts', formatCounts(status.transportAttempts)),
+      metricCard('Transport Success', formatCounts(status.transportSuccess)),
     ];
 
     els.metricCards.innerHTML = metrics.join('');

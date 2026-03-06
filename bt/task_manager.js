@@ -226,6 +226,14 @@ class TaskManager {
       maxDhtQueries: Number.isInteger(options.maxDhtQueries) && options.maxDhtQueries > 0 ? options.maxDhtQueries : 40,
       maxDhtPeers: Number.isInteger(options.maxDhtPeers) && options.maxDhtPeers > 0 ? options.maxDhtPeers : 200,
       maxUtpProbes: Number.isInteger(options.maxUtpProbes) && options.maxUtpProbes > 0 ? options.maxUtpProbes : 20,
+      transportMode: typeof options.transportMode === 'string' ? options.transportMode : 'utp-preferred',
+      allowTransportFallback: options.allowTransportFallback !== false,
+      utpConnectTimeoutMs: Number.isInteger(options.utpConnectTimeoutMs) && options.utpConnectTimeoutMs > 0
+        ? options.utpConnectTimeoutMs
+        : 2500,
+      utpRetransmitTimeoutMs: Number.isInteger(options.utpRetransmitTimeoutMs) && options.utpRetransmitTimeoutMs > 0
+        ? options.utpRetransmitTimeoutMs
+        : 900,
     };
 
     this.tasks = new Map();

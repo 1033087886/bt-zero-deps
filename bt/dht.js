@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const dgram = require('dgram');
 
 const { encode, decode } = require('./bencode');
-const { parseCompactPeers, dedupePeers } = require('./tracker');
+const { parseCompactPeers, parseCompactPeers6, dedupePeers } = require('./tracker');
 
 const DEFAULT_BOOTSTRAP = [
   { host: 'router.bittorrent.com', port: 6881 },
@@ -43,7 +43,28 @@ function parseValuesPeers(values) {
   const peers = [];
   for (const value of values) {
     if (Buffer.isBuffer(value)) {
-      peers.push(...parseCompactPeers(value));
+      peers.push(...parseCompactPeers(value, {
+        source: 'dht',
+        family: 'ipv4',
+        transports: ['tcp', 'utp'],
+      }));
+    }
+  }
+
+  return peers;
+}
+
+function parseValuesPeers6(values) {
+  if (!Array.isArray(values)) return [];
+
+  const peers = [];
+  for (const value of values) {
+    if (Buffer.isBuffer(value)) {
+      peers.push(...parseCompactPeers6(value, {
+        source: 'dht',
+        family: 'ipv6',
+        transports: ['tcp', 'utp'],
+      }));
     }
   }
 
@@ -210,7 +231,10 @@ class DhtClient {
         const r = response.r;
         if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
 
-        const valuePeers = parseValuesPeers(r.values);
+        const valuePeers = [
+          ...parseValuesPeers(r.values),
+          ...parseValuesPeers6(r.values6),
+        ];
         if (valuePeers.length > 0) {
           peers.push(...valuePeers);
           if (peers.length >= maxPeers) break;

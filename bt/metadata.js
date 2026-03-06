@@ -4,6 +4,7 @@ const crypto = require('crypto');
 
 const { PeerClient } = require('./peer');
 const { dedupePeers } = require('./tracker');
+const { normalizePeer, normalizeTransportList } = require('./peer_utils');
 
 const METADATA_BLOCK_SIZE = 16 * 1024;
 const DEFAULT_MAX_METADATA = 8 * 1024 * 1024;
@@ -19,13 +20,39 @@ function normalizeMetadataSize(value, maxMetadataSize) {
   return value;
 }
 
-async function fetchMetadataFromPeer(peer, options) {
+function formatPeerLabel(peer) {
+  if (peer && peer.ip && String(peer.ip).includes(':')) {
+    return `[${peer.ip}]:${peer.port}`;
+  }
+  return `${peer.ip}:${peer.port}`;
+}
+
+function buildTransportPlan(peer, options) {
+  const modeRaw = typeof options.transportMode === 'string' ? options.transportMode.toLowerCase() : 'utp-preferred';
+  const base = normalizeTransportList(peer.transports || ['tcp', 'utp'], ['tcp', 'utp']);
+  const allowFallback = options.allowTransportFallback !== false;
+
+  let planned;
+  if (modeRaw === 'tcp') planned = ['tcp'];
+  else if (modeRaw === 'utp') planned = ['utp'];
+  else if (modeRaw === 'auto') planned = base;
+  else planned = normalizeTransportList(['utp', ...base], ['utp', 'tcp']);
+
+  if (!allowFallback && planned.length > 1) {
+    return [planned[0]];
+  }
+  return planned;
+}
+
+async function fetchMetadataFromPeer(peer, options, transport) {
   const client = new PeerClient(peer, {
     pieceCount: 1,
     infoHash: options.infoHash,
     peerId: options.peerId,
     timeoutMs: options.timeoutMs,
     enableExtensions: true,
+    transport,
+    utpConnectTimeoutMs: options.utpConnectTimeoutMs,
   });
 
   const pexPeers = [];
@@ -90,11 +117,12 @@ async function fetchMetadataFromPeer(peer, options) {
       throw new Error('Fetched metadata infohash mismatch');
     }
 
-    return {
-      infoRaw,
-      peer,
-      pexPeers: dedupePeers(pexPeers),
-    };
+      return {
+        infoRaw,
+        peer,
+        transport: client.connectedTransport || transport,
+        pexPeers: dedupePeers(pexPeers),
+      };
   } finally {
     client.off('pex', onPexPeers);
     client.close();
@@ -102,7 +130,10 @@ async function fetchMetadataFromPeer(peer, options) {
 }
 
 async function fetchMetadataFromPeers(options) {
-  const peers = dedupePeers(options.peers || []);
+  const peers = dedupePeers((options.peers || []).map((peer) => normalizePeer(peer, {
+    source: peer && peer.source ? peer.source : '',
+    transports: ['tcp', 'utp'],
+  })).filter(Boolean));
   if (peers.length === 0) {
     throw new Error('No peers available for metadata fetch');
   }
@@ -116,24 +147,29 @@ async function fetchMetadataFromPeers(options) {
   let discoveredPexPeers = [];
 
   for (const peer of peers) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const result = await fetchMetadataFromPeer(peer, {
-        infoHash: options.infoHash,
-        peerId: options.peerId,
-        timeoutMs,
-        maxMetadataSize,
-        onPexPeers: options.onPexPeers,
-      });
-      discoveredPexPeers = dedupePeers([...discoveredPexPeers, ...result.pexPeers]);
-      return {
-        infoRaw: result.infoRaw,
-        peer: result.peer,
-        pexPeers: discoveredPexPeers,
-        errors,
-      };
-    } catch (err) {
-      errors.push(`[${peer.ip}:${peer.port}] ${err.message}`);
+    const transports = buildTransportPlan(peer, options);
+    for (const transport of transports) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const result = await fetchMetadataFromPeer(peer, {
+          infoHash: options.infoHash,
+          peerId: options.peerId,
+          timeoutMs,
+          maxMetadataSize,
+          onPexPeers: options.onPexPeers,
+          utpConnectTimeoutMs: options.utpConnectTimeoutMs,
+        }, transport);
+        discoveredPexPeers = dedupePeers([...discoveredPexPeers, ...result.pexPeers]);
+        return {
+          infoRaw: result.infoRaw,
+          peer: result.peer,
+          transport: result.transport,
+          pexPeers: discoveredPexPeers,
+          errors,
+        };
+      } catch (err) {
+        errors.push(`[${formatPeerLabel(peer)} transport=${transport}] ${err.message}`);
+      }
     }
   }
 

@@ -10,13 +10,21 @@ const crypto = require('crypto');
 
 const { encode, decode, decodePrefixNode } = require('./bencode');
 const { parseTorrentFile } = require('./torrent');
-const { announceTrackers, parseCompactPeers, dedupePeers } = require('./tracker');
+const { announceTrackers, parseCompactPeers, parseCompactPeers6, dedupePeers } = require('./tracker');
 const { PeerClient, buildHandshake, bitfieldHasPiece } = require('./peer');
 const { TorrentStorage } = require('./storage');
 const { ProgressStore } = require('./progress');
 const { parseMagnetURI } = require('./magnet');
 const { parseNodesCompact } = require('./dht');
-const { buildPacket, parsePacket, UTP_TYPE_SYN } = require('./utp');
+const {
+  buildPacket,
+  parsePacket,
+  UTP_TYPE_DATA,
+  UTP_TYPE_FIN,
+  UTP_TYPE_STATE,
+  UTP_TYPE_SYN,
+} = require('./utp');
+const { parsePeerEndpoint } = require('./peer_utils');
 
 function assert(condition, message) {
   if (!condition) {
@@ -45,6 +53,68 @@ function makeCompactPeer(ip, port) {
   out[2] = parts[2];
   out[3] = parts[3];
   out.writeUInt16BE(port, 4);
+  return out;
+}
+
+function parseIpv6TextToBuffer(ip) {
+  if (net.isIP(ip) !== 6) {
+    throw new Error(`Invalid IPv6 ${ip}`);
+  }
+
+  let text = ip.toLowerCase();
+  const zoneIndex = text.indexOf('%');
+  if (zoneIndex !== -1) {
+    text = text.slice(0, zoneIndex);
+  }
+
+  const expandPart = (part) => {
+    if (!part) return [];
+    const segments = part.split(':');
+    const output = [];
+    for (const segment of segments) {
+      if (!segment) continue;
+      if (segment.includes('.')) {
+        const nums = segment.split('.').map((x) => Number(x));
+        if (nums.length !== 4 || nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+          throw new Error(`Invalid embedded IPv4 in IPv6 ${ip}`);
+        }
+        output.push((nums[0] << 8) | nums[1]);
+        output.push((nums[2] << 8) | nums[3]);
+      } else {
+        output.push(Number.parseInt(segment, 16));
+      }
+    }
+    return output;
+  };
+
+  let groups;
+  const doubleIndex = text.indexOf('::');
+  if (doubleIndex === -1) {
+    groups = expandPart(text);
+    if (groups.length !== 8) {
+      throw new Error(`IPv6 group count mismatch for ${ip}`);
+    }
+  } else {
+    const left = expandPart(text.slice(0, doubleIndex));
+    const right = expandPart(text.slice(doubleIndex + 2));
+    const zeros = 8 - (left.length + right.length);
+    if (zeros < 0) {
+      throw new Error(`IPv6 compressed form invalid for ${ip}`);
+    }
+    groups = left.concat(new Array(zeros).fill(0), right);
+  }
+
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 8; i += 1) {
+    out.writeUInt16BE(groups[i] & 0xffff, i * 2);
+  }
+  return out;
+}
+
+function makeCompactPeer6(ip, port) {
+  const out = Buffer.alloc(18);
+  parseIpv6TextToBuffer(ip).copy(out, 0);
+  out.writeUInt16BE(port, 16);
   return out;
 }
 
@@ -92,6 +162,19 @@ async function runOfflineModuleTests(tempRoot, log) {
   assert(parsedPeers.length === 3, 'compact peer parse length mismatch');
   const uniquePeers = dedupePeers(parsedPeers);
   assert(uniquePeers.length === 2, 'peer dedupe mismatch');
+
+  const compact6 = Buffer.concat([
+    makeCompactPeer6('::1', 7001),
+    makeCompactPeer6('2001:db8::1', 7002),
+  ]);
+  const parsedPeers6 = parseCompactPeers6(compact6);
+  assert(parsedPeers6.length === 2, 'compact peer6 parse length mismatch');
+  assert(parsedPeers6[0].family === 'ipv6', 'compact peer6 family mismatch');
+
+  const parsedPeerHintV4 = parsePeerEndpoint('127.0.0.1:6881');
+  assert(parsedPeerHintV4 && parsedPeerHintV4.family === 'ipv4', 'peer endpoint IPv4 parse mismatch');
+  const parsedPeerHintV6 = parsePeerEndpoint('[2001:db8::2]:6881');
+  assert(parsedPeerHintV6 && parsedPeerHintV6.family === 'ipv6', 'peer endpoint IPv6 parse mismatch');
 
   const magnet = parseMagnetURI('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.example.com:80/announce');
   assert(magnet.infoHashHex === '0123456789abcdef0123456789abcdef01234567', 'magnet infohash parse mismatch');
@@ -202,6 +285,10 @@ async function runOfflineModuleTests(tempRoot, log) {
   return { meta, content, pieceLength };
 }
 
+function incSeq16(value) {
+  return (value + 1) & 0xffff;
+}
+
 function createMockPeerServer({ content, infoHash, pieceLength }) {
   const server = net.createServer((socket) => {
     let buffer = Buffer.alloc(0);
@@ -293,6 +380,177 @@ function createMockPeerServer({ content, infoHash, pieceLength }) {
   });
 }
 
+function createMockUtpPeerServer({ content, infoHash, pieceLength }) {
+  const socket = dgram.createSocket('udp4');
+  const sessions = new Map();
+  const remotePeerId = Buffer.from('-ST0001-REMOTE-U-PEER', 'utf8').subarray(0, 20);
+  const pieceCount = Math.ceil(content.length / pieceLength);
+  const bitfield = Buffer.alloc(Math.ceil(pieceCount / 8));
+  for (let i = 0; i < pieceCount; i += 1) {
+    const byteIndex = Math.floor(i / 8);
+    const bitIndex = i % 8;
+    bitfield[byteIndex] |= (0x80 >> bitIndex);
+  }
+
+  const sessionKey = (rinfo) => `${rinfo.address}:${rinfo.port}`;
+
+  function sendPacket(session, type, seqNr, payload = Buffer.alloc(0)) {
+    const packet = buildPacket(
+      type,
+      session.sendConnectionId,
+      seqNr,
+      session.lastClientSeq,
+      payload
+    );
+    socket.send(packet, session.port, session.address);
+  }
+
+  function sendState(session) {
+    sendPacket(session, UTP_TYPE_STATE, session.serverSeq, Buffer.alloc(0));
+  }
+
+  function sendData(session, payload) {
+    for (let offset = 0; offset < payload.length; offset += 1000) {
+      const end = Math.min(payload.length, offset + 1000);
+      const chunk = payload.subarray(offset, end);
+      session.serverSeq = incSeq16(session.serverSeq);
+      sendPacket(session, UTP_TYPE_DATA, session.serverSeq, chunk);
+    }
+  }
+
+  function processBtStream(session, incoming) {
+    session.btBuffer = Buffer.concat([session.btBuffer, incoming]);
+
+    if (!session.btHandshakeDone) {
+      if (session.btBuffer.length < 1) return;
+      const pstrlen = session.btBuffer.readUInt8(0);
+      const hsLen = 49 + pstrlen;
+      if (session.btBuffer.length < hsLen) return;
+
+      const handshake = session.btBuffer.subarray(0, hsLen);
+      session.btBuffer = session.btBuffer.subarray(hsLen);
+
+      const protocol = handshake.subarray(1, 1 + pstrlen).toString('utf8');
+      const gotInfoHash = handshake.subarray(1 + pstrlen + 8, 1 + pstrlen + 8 + 20);
+      if (protocol !== 'BitTorrent protocol' || !gotInfoHash.equals(infoHash)) {
+        sessions.delete(session.key);
+        return;
+      }
+
+      sendData(session, buildHandshake(infoHash, remotePeerId));
+      sendData(session, buildMessage(5, bitfield));
+      session.btHandshakeDone = true;
+    }
+
+    while (session.btBuffer.length >= 4) {
+      const msgLen = session.btBuffer.readUInt32BE(0);
+      if (session.btBuffer.length < 4 + msgLen) return;
+
+      const packet = session.btBuffer.subarray(4, 4 + msgLen);
+      session.btBuffer = session.btBuffer.subarray(4 + msgLen);
+
+      if (msgLen === 0) continue;
+      const id = packet.readUInt8(0);
+      const payload = packet.subarray(1);
+
+      if (id === 2) {
+        sendData(session, buildMessage(1));
+        continue;
+      }
+
+      if (id === 6 && payload.length === 12) {
+        const index = payload.readUInt32BE(0);
+        const begin = payload.readUInt32BE(4);
+        const length = payload.readUInt32BE(8);
+
+        const globalStart = index * pieceLength + begin;
+        const globalEnd = globalStart + length;
+        if (globalStart >= content.length || globalEnd > content.length) {
+          sessions.delete(session.key);
+          return;
+        }
+
+        const block = content.subarray(globalStart, globalEnd);
+        const piecePayload = Buffer.alloc(8 + block.length);
+        piecePayload.writeUInt32BE(index, 0);
+        piecePayload.writeUInt32BE(begin, 4);
+        block.copy(piecePayload, 8);
+        sendData(session, buildMessage(7, piecePayload));
+      }
+    }
+  }
+
+  socket.on('message', (msg, rinfo) => {
+    let packet;
+    try {
+      packet = parsePacket(msg);
+    } catch (_) {
+      return;
+    }
+
+    const key = sessionKey(rinfo);
+
+    if (packet.type === UTP_TYPE_SYN) {
+      const session = {
+        key,
+        address: rinfo.address,
+        port: rinfo.port,
+        sendConnectionId: packet.connectionId,
+        recvConnectionId: (packet.connectionId + 1) & 0xffff,
+        lastClientSeq: packet.seqNr,
+        serverSeq: crypto.randomBytes(2).readUInt16BE(0),
+        btBuffer: Buffer.alloc(0),
+        btHandshakeDone: false,
+      };
+      sessions.set(key, session);
+      sendState(session);
+      return;
+    }
+
+    const session = sessions.get(key);
+    if (!session) return;
+
+    if (packet.type === UTP_TYPE_STATE) {
+      return;
+    }
+
+    if (packet.connectionId !== session.recvConnectionId) {
+      return;
+    }
+
+    if (packet.type === UTP_TYPE_DATA) {
+      const expected = incSeq16(session.lastClientSeq);
+      if (packet.seqNr === expected) {
+        session.lastClientSeq = packet.seqNr;
+        if (packet.payload.length > 0) {
+          processBtStream(session, packet.payload);
+        }
+      }
+      sendState(session);
+      return;
+    }
+
+    if (packet.type === UTP_TYPE_FIN) {
+      const expected = incSeq16(session.lastClientSeq);
+      if (packet.seqNr === expected) {
+        session.lastClientSeq = packet.seqNr;
+      }
+      sendState(session);
+      sessions.delete(key);
+    }
+  });
+
+  return new Promise((resolve, reject) => {
+    socket.on('error', reject);
+    socket.bind(0, '127.0.0.1', () => {
+      resolve({
+        socket,
+        port: socket.address().port,
+      });
+    });
+  });
+}
+
 function createMockHttpTracker(compactPeers) {
   const server = http.createServer((req, res) => {
     if (!req.url || !req.url.startsWith('/announce')) {
@@ -368,6 +626,12 @@ function isListenPermissionError(err) {
   return /operation not permitted/i.test(String(err.message || ''));
 }
 
+function isIpv6UnavailableError(err) {
+  if (!err) return false;
+  if (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL' || err.code === 'ENETUNREACH') return true;
+  return /address family not supported/i.test(String(err.message || ''));
+}
+
 async function runOptionalNetworkIntegration(meta, content, pieceLength, log) {
   const cleanup = [];
 
@@ -438,6 +702,95 @@ async function runOptionalNetworkIntegration(meta, content, pieceLength, log) {
   }
 }
 
+async function runOptionalUtpIntegration(meta, content, pieceLength, log) {
+  const cleanup = [];
+
+  try {
+    const { socket: utpServer, port } = await createMockUtpPeerServer({
+      content,
+      infoHash: meta.infoHash,
+      pieceLength,
+    });
+    cleanup.push(() => closeUdpServer(utpServer));
+
+    const selfPeerId = Buffer.from('-ST0001-SELFTEST-UTP1', 'utf8').subarray(0, 20);
+    const peerClient = new PeerClient({ ip: '127.0.0.1', port }, {
+      pieceCount: meta.pieceCount,
+      infoHash: meta.infoHash,
+      peerId: selfPeerId,
+      timeoutMs: 5000,
+      transport: 'utp',
+      utpConnectTimeoutMs: 3000,
+    });
+
+    await peerClient.connect();
+    assert(peerClient.connectedTransport === 'utp', 'uTP integration did not select uTP transport');
+
+    const rebuilt = [];
+    for (let index = 0; index < meta.pieceCount; index += 1) {
+      const size = pieceSize(meta.totalLength, meta.pieceLength, index);
+      // eslint-disable-next-line no-await-in-loop
+      const piece = await peerClient.downloadPiece(index, size, {
+        blockSize: 8,
+        timeoutMs: 5000,
+      });
+      assert(sha1(piece).equals(meta.pieceHashes[index]), `uTP piece hash mismatch at index ${index}`);
+      rebuilt.push(piece);
+    }
+
+    peerClient.close();
+    assert(Buffer.concat(rebuilt).equals(content), 'uTP peer download content mismatch');
+
+    log('[self-test] uTP data-channel integration checks passed');
+  } finally {
+    while (cleanup.length > 0) {
+      const item = cleanup.pop();
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await item();
+      } catch (_) {
+        // best effort
+      }
+    }
+  }
+}
+
+async function runOptionalIpv6Loopback(log) {
+  const server = net.createServer((socket) => {
+    socket.end('ok');
+  });
+
+  try {
+    const port = await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '::1', () => {
+        resolve(server.address().port);
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      const client = net.createConnection({ host: '::1', port, family: 6 }, () => {});
+      let got = '';
+
+      client.on('data', (chunk) => {
+        got += chunk.toString('utf8');
+      });
+      client.on('end', () => {
+        if (got !== 'ok') {
+          reject(new Error(`Unexpected IPv6 loopback payload: ${got}`));
+          return;
+        }
+        resolve();
+      });
+      client.on('error', reject);
+    });
+
+    log('[self-test] IPv6 loopback checks passed');
+  } finally {
+    await closeNetServer(server);
+  }
+}
+
 async function runSelfTest(options = {}) {
   const verbose = options.verbose !== false;
   const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bt-mvp-selftest-'));
@@ -454,6 +807,26 @@ async function runSelfTest(options = {}) {
     } catch (err) {
       if (isListenPermissionError(err)) {
         log('[self-test] network integration skipped: sandbox does not allow local listen/bind');
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      await runOptionalUtpIntegration(offline.meta, offline.content, offline.pieceLength, log);
+    } catch (err) {
+      if (isListenPermissionError(err)) {
+        log('[self-test] uTP integration skipped: sandbox does not allow local listen/bind');
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      await runOptionalIpv6Loopback(log);
+    } catch (err) {
+      if (isListenPermissionError(err) || isIpv6UnavailableError(err)) {
+        log('[self-test] IPv6 loopback skipped: environment does not expose usable ::1 listener');
       } else {
         throw err;
       }
