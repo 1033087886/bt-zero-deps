@@ -286,7 +286,11 @@
     if (!task || !task.canDelete) return;
 
     const title = task.torrentName || task.infoHashHex || task.id;
-    els.deleteModalText.textContent = `Delete "${title}" (state: ${formatState(task.state)}). Choose whether local files should be removed.`;
+    const stateText = formatState(task.state);
+    const stopThenDelete = task.state === 'running' || task.state === 'stopping';
+    els.deleteModalText.textContent = stopThenDelete
+      ? `Delete "${title}" (state: ${stateText}). This will stop the task first, then continue delete automatically. Choose whether local files should be removed.`
+      : `Delete "${title}" (state: ${stateText}). Choose whether local files should be removed.`;
     els.deleteModal.classList.remove('hidden');
     setDeleteButtonsDisabled(false);
   }

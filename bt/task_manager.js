@@ -36,6 +36,10 @@ function summarizeMeta(meta) {
 }
 
 const DELETABLE_TASK_STATES = new Set(['idle', 'completed', 'error', 'stopped', 'incomplete']);
+const DELETE_WITH_STOP_STATES = new Set(['running', 'stopping']);
+const DEFAULT_STOP_TIMEOUT_MS = 30000;
+const DELETE_VERIFY_RETRIES = 12;
+const DELETE_VERIFY_DELAY_MS = 120;
 
 function isInsideDir(baseDir, candidatePath) {
   const base = path.resolve(baseDir);
@@ -48,6 +52,10 @@ function createTaskError(code, statusCode, message) {
   err.code = code;
   err.statusCode = statusCode;
   return err;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 class DownloadTask {
@@ -231,7 +239,7 @@ class DownloadTask {
       canStart: !this.runPromise && (this.state === 'idle' || this.state === 'incomplete' || this.state === 'stopped' || this.state === 'error'),
       canStop: Boolean(this.runPromise),
       canResume: !this.runPromise && (this.state === 'stopped' || this.state === 'incomplete' || this.state === 'error'),
-      canDelete: !this.runPromise && DELETABLE_TASK_STATES.has(this.state),
+      canDelete: DELETABLE_TASK_STATES.has(this.state) || DELETE_WITH_STOP_STATES.has(this.state),
     };
   }
 }
@@ -325,13 +333,76 @@ class TaskManager {
     return task.resume(this.engineDefaults);
   }
 
+  resolveTaskOutDir(task) {
+    return path.resolve(task.outDir || this.baseOutDir);
+  }
+
+  collectTaskMetaFiles(task) {
+    const output = [];
+    const seen = new Set();
+    const sources = [];
+
+    if (task.meta && Array.isArray(task.meta.files)) {
+      sources.push(task.meta.files);
+    }
+    if (task.result && task.result.meta && Array.isArray(task.result.meta.files)) {
+      sources.push(task.result.meta.files);
+    }
+
+    for (const list of sources) {
+      for (const entry of list) {
+        if (!entry || !Array.isArray(entry.pathParts) || entry.pathParts.length === 0) continue;
+        const key = entry.pathParts.join('\0');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        output.push(entry);
+      }
+    }
+
+    return output;
+  }
+
+  collectTaskNames(task) {
+    const names = new Set();
+    const addName = (name) => {
+      if (typeof name !== 'string') return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      names.add(trimmed);
+    };
+
+    addName(task.meta && task.meta.name);
+    addName(task.result && task.result.meta && task.result.meta.name);
+    addName(task.status && task.status.torrentName);
+    addName(task.result && task.result.finalStatus && task.result.finalStatus.torrentName);
+    addName(task.torrentName);
+
+    return Array.from(names.values());
+  }
+
+  collectTaskInfoHashes(task) {
+    const infoHashes = new Set();
+    const addHash = (value) => {
+      if (typeof value !== 'string') return;
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      infoHashes.add(trimmed);
+    };
+
+    addHash(task.meta && task.meta.infoHashHex);
+    addHash(task.result && task.result.meta && task.result.meta.infoHashHex);
+    addHash(task.status && task.status.infoHashHex);
+    addHash(task.result && task.result.finalStatus && task.result.finalStatus.infoHashHex);
+
+    return Array.from(infoHashes.values());
+  }
+
   collectTaskOutputTargets(task) {
-    const outDir = path.resolve(task.outDir || this.baseOutDir);
+    const outDir = this.resolveTaskOutDir(task);
     const targets = new Set();
-    const metaFiles = task.meta && Array.isArray(task.meta.files) ? task.meta.files : [];
+    const metaFiles = this.collectTaskMetaFiles(task);
 
     for (const entry of metaFiles) {
-      if (!entry || !Array.isArray(entry.pathParts) || entry.pathParts.length === 0) continue;
       const safeParts = entry.pathParts.map((part) => sanitizePathPart(part));
       const filePath = path.resolve(outDir, ...safeParts);
       if (!isInsideDir(outDir, filePath)) continue;
@@ -342,8 +413,35 @@ class TaskManager {
     return Array.from(targets.values());
   }
 
-  collectTaskProgressTargets(task) {
-    const outDir = path.resolve(task.outDir || this.baseOutDir);
+  collectTaskOutputRootTargets(task) {
+    const outDir = this.resolveTaskOutDir(task);
+    const targets = new Set();
+    const metaFiles = this.collectTaskMetaFiles(task);
+
+    for (const entry of metaFiles) {
+      const rootPart = sanitizePathPart(entry.pathParts[0]);
+      const rootPath = path.resolve(outDir, rootPart);
+      if (!isInsideDir(outDir, rootPath)) continue;
+      if (rootPath === outDir || rootPath === this.baseOutDir) continue;
+      targets.add(rootPath);
+    }
+
+    if (targets.size > 0) {
+      return Array.from(targets.values());
+    }
+
+    for (const name of this.collectTaskNames(task)) {
+      const fallback = path.resolve(outDir, sanitizePathPart(name));
+      if (!isInsideDir(outDir, fallback)) continue;
+      if (fallback === outDir || fallback === this.baseOutDir) continue;
+      targets.add(fallback);
+    }
+
+    return Array.from(targets.values());
+  }
+
+  async collectTaskProgressTargets(task) {
+    const outDir = this.resolveTaskOutDir(task);
     const candidates = new Set();
 
     if (task.result && typeof task.result.progressPath === 'string' && task.result.progressPath) {
@@ -352,47 +450,133 @@ class TaskManager {
     if (task.status && typeof task.status.progressPath === 'string' && task.status.progressPath) {
       candidates.add(task.status.progressPath);
     }
-    if (task.meta && task.meta.infoHashHex) {
-      candidates.add(defaultProgressPath(outDir, task.meta.name || task.torrentName || 'torrent', task.meta.infoHashHex));
+    if (task.result && task.result.finalStatus && typeof task.result.finalStatus.progressPath === 'string' && task.result.finalStatus.progressPath) {
+      candidates.add(task.result.finalStatus.progressPath);
+    }
+
+    const names = this.collectTaskNames(task);
+    const infoHashes = this.collectTaskInfoHashes(task);
+    for (const infoHashHex of infoHashes) {
+      if (names.length === 0) {
+        candidates.add(defaultProgressPath(outDir, 'torrent', infoHashHex));
+      } else {
+        for (const name of names) {
+          candidates.add(defaultProgressPath(outDir, name, infoHashHex));
+        }
+      }
+    }
+
+    if (infoHashes.length > 0) {
+      let fileNames = [];
+      try {
+        fileNames = await fs.promises.readdir(outDir);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      for (const fileName of fileNames) {
+        if (typeof fileName !== 'string' || !fileName.startsWith('.')) continue;
+        for (const infoHashHex of infoHashes) {
+          if (fileName.endsWith(`.${infoHashHex}.bt-progress.json`)) {
+            candidates.add(path.join(outDir, fileName));
+          }
+        }
+      }
     }
 
     const targets = [];
     for (const candidate of candidates.values()) {
       const progressPath = path.resolve(candidate);
       if (!isInsideDir(outDir, progressPath)) continue;
-      if (progressPath === this.baseOutDir) continue;
-      if (progressPath === outDir) continue;
+      if (progressPath === this.baseOutDir || progressPath === outDir) continue;
       targets.push(progressPath);
     }
 
     return targets;
   }
 
+  async pathExists(targetPath) {
+    try {
+      await fs.promises.lstat(targetPath);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  async waitForPathMissing(targetPath) {
+    for (let attempt = 0; attempt <= DELETE_VERIFY_RETRIES; attempt += 1) {
+      const exists = await this.pathExists(targetPath);
+      if (!exists) return;
+      if (attempt === DELETE_VERIFY_RETRIES) {
+        throw new Error(`Delete verification failed, path still exists: ${targetPath}`);
+      }
+      // SMB mount metadata visibility may lag briefly after rm(2).
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(DELETE_VERIFY_DELAY_MS);
+    }
+  }
+
+  async removePathAndVerify(targetPath, options = {}) {
+    const existedBefore = await this.pathExists(targetPath);
+    await fs.promises.rm(targetPath, {
+      recursive: options.recursive === true,
+      force: true,
+      maxRetries: 4,
+      retryDelay: 100,
+    });
+    if (existedBefore) {
+      await this.waitForPathMissing(targetPath);
+    }
+    return existedBefore;
+  }
+
+  async waitForTaskStop(task, timeoutMs) {
+    if (!task.runPromise) return;
+
+    const waitMs = Number.isInteger(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_STOP_TIMEOUT_MS;
+
+    let timer = null;
+    try {
+      await Promise.race([
+        task.runPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(createTaskError('TASK_STOP_TIMEOUT', 409, `Task did not stop within ${waitMs}ms`));
+          }, waitMs);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async deleteTaskFiles(task) {
-    const outDir = path.resolve(task.outDir || this.baseOutDir);
     const outputTargets = this.collectTaskOutputTargets(task);
-    const progressTargets = this.collectTaskProgressTargets(task);
+    const outputRootTargets = this.collectTaskOutputRootTargets(task);
+    const progressTargets = await this.collectTaskProgressTargets(task);
     const deletedPaths = [];
-    const candidateDirs = new Set();
+    const outputDeleteTargets = outputRootTargets.length > 0 ? outputRootTargets : outputTargets;
 
-    for (const filePath of outputTargets) {
-      await fs.promises.rm(filePath, {
-        recursive: true,
-        force: true,
-      });
-      deletedPaths.push(filePath);
-
-      let dirPath = path.dirname(filePath);
-      while (isInsideDir(outDir, dirPath) && dirPath !== outDir) {
-        candidateDirs.add(dirPath);
-        const parent = path.dirname(dirPath);
-        if (parent === dirPath) break;
-        dirPath = parent;
+    const outputSorted = outputDeleteTargets.sort((a, b) => b.length - a.length);
+    for (const outputPath of outputSorted) {
+      // eslint-disable-next-line no-await-in-loop
+      const removed = await this.removePathAndVerify(outputPath, { recursive: true });
+      if (removed) {
+        deletedPaths.push(outputPath);
       }
     }
 
     for (const progressPath of progressTargets) {
       try {
+        // eslint-disable-next-line no-await-in-loop
         const stat = await fs.promises.lstat(progressPath);
         if (stat.isDirectory()) continue;
       } catch (err) {
@@ -400,19 +584,10 @@ class TaskManager {
         throw err;
       }
 
-      await fs.promises.rm(progressPath, { force: true });
-      deletedPaths.push(progressPath);
-    }
-
-    const dirsDesc = Array.from(candidateDirs.values()).sort((a, b) => b.length - a.length);
-    for (const dirPath of dirsDesc) {
-      if (dirPath === outDir || dirPath === this.baseOutDir) continue;
-      try {
-        await fs.promises.rmdir(dirPath);
-      } catch (err) {
-        if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTEMPTY')) {
-          throw err;
-        }
+      // eslint-disable-next-line no-await-in-loop
+      const removed = await this.removePathAndVerify(progressPath, { recursive: false });
+      if (removed) {
+        deletedPaths.push(progressPath);
       }
     }
 
@@ -425,8 +600,29 @@ class TaskManager {
       throw createTaskError('TASK_NOT_FOUND', 404, 'Task not found');
     }
 
-    if (task.runPromise || task.state === 'running' || task.state === 'stopping') {
-      throw createTaskError('TASK_RUNNING', 409, 'Task is still running. Stop it before deleting.');
+    const stopAndDelete = options.stopAndDelete !== false;
+    const stopTimeoutMs = Number.isInteger(options.stopTimeoutMs) && options.stopTimeoutMs > 0
+      ? options.stopTimeoutMs
+      : DEFAULT_STOP_TIMEOUT_MS;
+    let waitedForStop = false;
+
+    if (task.runPromise || DELETE_WITH_STOP_STATES.has(task.state)) {
+      if (!stopAndDelete) {
+        throw createTaskError('TASK_RUNNING', 409, 'Task is still running. Stop it before deleting.');
+      }
+
+      task.stop();
+      waitedForStop = true;
+      await this.waitForTaskStop(task, stopTimeoutMs);
+    }
+
+    if (task.state === 'stopping' && !task.runPromise) {
+      task.state = 'stopped';
+      task.touch();
+    }
+
+    if (task.runPromise || DELETE_WITH_STOP_STATES.has(task.state)) {
+      throw createTaskError('TASK_RUNNING', 409, 'Task is still running. Stop+delete is not finished yet, please retry.');
     }
 
     if (!DELETABLE_TASK_STATES.has(task.state)) {
@@ -444,6 +640,7 @@ class TaskManager {
       id: task.id,
       state: task.state,
       deleteFiles,
+      waitedForStop,
       deletedPaths,
     };
   }
