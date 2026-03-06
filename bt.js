@@ -2,6 +2,8 @@
 'use strict';
 
 const path = require('path');
+const { disableProxyEnv } = require('./bt/no_proxy');
+const disabledProxyEnv = disableProxyEnv();
 
 const { runSelfTest } = require('./bt/selftest');
 const { downloadTorrent, formatBytes, generatePeerId } = require('./bt/engine');
@@ -355,6 +357,10 @@ async function runCliDownload(args) {
 }
 
 async function main() {
+  if (disabledProxyEnv.length > 0) {
+    console.log(`[runtime] proxy env disabled: ${disabledProxyEnv.join(', ')}`);
+  }
+
   let args;
   try {
     args = parseArgs(process.argv.slice(2));

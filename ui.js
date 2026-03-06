@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 
+const { disableProxyEnv } = require('./bt/no_proxy');
+const disabledProxyEnv = disableProxyEnv();
+
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -297,6 +300,10 @@ async function handleApi(req, res, taskManager, pathname) {
 }
 
 async function main() {
+  if (disabledProxyEnv.length > 0) {
+    console.log(`[runtime] proxy env disabled: ${disabledProxyEnv.join(', ')}`);
+  }
+
   let args;
   try {
     args = parseArgs(process.argv.slice(2));
