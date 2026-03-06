@@ -562,6 +562,15 @@ class PeerClient extends EventEmitter {
       emitRequestState();
 
       if (!result.ok) {
+        const message = String(result.err && result.err.message ? result.err.message : result.err || '');
+        if (typeof options.onBlockTimeout === 'function' && message.toLowerCase().includes('block timeout')) {
+          options.onBlockTimeout({
+            index,
+            begin: result.begin,
+            timeoutMs: blockTimeoutMs,
+            message,
+          });
+        }
         throw result.err;
       }
 

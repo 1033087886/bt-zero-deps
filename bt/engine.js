@@ -16,16 +16,27 @@ const { normalizePeer, normalizeTransportList, peerKey: buildPeerKey } = require
 
 const TRACKER_PEER_BOOTSTRAP_THRESHOLD = 5;
 const VALID_NET_PROFILES = new Set(['default', 'cn']);
-const PUBLIC_TRACKER_BOOTSTRAP = Object.freeze([
+const PUBLIC_TRACKER_BOOTSTRAP_DEFAULT = Object.freeze([
   'udp://tracker.opentrackr.org:1337/announce',
+  'https://tracker.opentrackr.org:443/announce',
+  'udp://tracker.ipv6tracker.org:6969/announce',
+  'https://tracker.ipv6tracker.org:443/announce',
   'udp://tracker.openbittorrent.com:6969/announce',
+  'http://tracker.openbittorrent.com:80/announce',
   'udp://open.stealth.si:80/announce',
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://tracker.internetwarriors.net:1337/announce',
   'udp://tracker.moeking.me:6969/announce',
   'udp://explodie.org:6969/announce',
+]);
+const PUBLIC_TRACKER_BOOTSTRAP_CN = Object.freeze([
   'https://tracker.opentrackr.org:443/announce',
-  'http://tracker.openbittorrent.com:80/announce',
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://tracker.ipv6tracker.org:6969/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://tracker.moeking.me:6969/announce',
+  'udp://explodie.org:6969/announce',
 ]);
 
 class StopRequestedError extends Error {
@@ -73,6 +84,13 @@ function normalizeNetProfile(value) {
 function toPositiveInt(value, fallback) {
   if (Number.isInteger(value) && value > 0) return value;
   return fallback;
+}
+
+function clampInt(value, min, max) {
+  const safeValue = Number.isFinite(value) ? value : min;
+  if (safeValue < min) return min;
+  if (safeValue > max) return max;
+  return Math.round(safeValue);
 }
 
 function dedupeTrackerURLs(trackers) {
@@ -161,7 +179,13 @@ function createPieceWork(index, size, blockSize) {
 }
 
 function classifyPeerFailure(err) {
-  const message = String(err && err.message ? err.message : err || '').toLowerCase();
+  const parts = [];
+  if (err && err.message) parts.push(err.message);
+  else if (err) parts.push(String(err));
+  if (err && Array.isArray(err.transportErrors)) {
+    parts.push(...err.transportErrors);
+  }
+  const message = parts.join(' | ').toLowerCase();
   if (!message) return 'unknown';
   if (message.includes('bitfield timeout')) return 'no-bitfield';
   if (message.includes('unchoke timeout')) return 'unchoke-timeout';
@@ -177,14 +201,22 @@ function classifyPeerFailure(err) {
   return 'other';
 }
 
-function penaltyForFailure(failureClass) {
+function penaltyForFailure(failureClass, runtime = null) {
   if (failureClass === 'no-bitfield') return { points: 5, cooldownMs: 45 * 1000 };
   if (failureClass === 'connect-fail') return { points: 4, cooldownMs: 30 * 1000 };
   if (failureClass === 'disconnected') return { points: 4, cooldownMs: 25 * 1000 };
   if (failureClass === 'peer-timeout') return { points: 4, cooldownMs: 30 * 1000 };
   if (failureClass === 'unchoke-timeout') return { points: 4, cooldownMs: 30 * 1000 };
-  if (failureClass === 'block-timeout') return { points: 3, cooldownMs: 18 * 1000 };
-  if (failureClass === 'timeout') return { points: 3, cooldownMs: 20 * 1000 };
+  if (failureClass === 'block-timeout') {
+    const streak = runtime && Number.isInteger(runtime.blockTimeoutStreak)
+      ? Math.max(1, runtime.blockTimeoutStreak)
+      : 1;
+    return {
+      points: clampInt(5 + ((streak - 1) * 3), 5, 18),
+      cooldownMs: clampInt((20 + ((streak - 1) * 12)) * 1000, 20 * 1000, 120 * 1000),
+    };
+  }
+  if (failureClass === 'timeout') return { points: 4, cooldownMs: 24 * 1000 };
   if (failureClass === 'sha1-mismatch') return { points: 6, cooldownMs: 60 * 1000 };
   return { points: 2, cooldownMs: 12 * 1000 };
 }
@@ -211,6 +243,7 @@ function ensurePeerRuntime(runtimeMap, peer) {
       verifiedBytes: 0,
       verifiedPieces: 0,
       noDataSessions: 0,
+      blockTimeoutStreak: 0,
       penaltyPoints: 0,
       penaltyUntil: 0,
       lastFailureClass: '',
@@ -240,20 +273,69 @@ function shouldPreferIpv6(options, state) {
 
 function peerPriorityScore(peer, runtime, state, now) {
   const activePenalty = runtime.penaltyUntil > now ? 120 : 0;
+  const recentSuccessBoost = runtime.lastSuccessAt > 0 && (now - runtime.lastSuccessAt) < 45 * 1000 ? 8 : 0;
+  const throughputScore = runtime.sessionsSucceeded > 0
+    ? Math.floor((runtime.verifiedBytes / runtime.sessionsSucceeded) / (256 * 1024))
+    : 0;
   const base = runtime.verifiedPieces * 22
     + runtime.sessionsSucceeded * 8
+    + throughputScore
+    + recentSuccessBoost
     + Math.floor(runtime.verifiedBytes / (256 * 1024))
     + Math.floor(runtime.downloadedBytes / (512 * 1024))
     + runtime.handshakeSeen
     + runtime.bitfieldSeen * 2
     + runtime.unchokeSeen * 2
+    - runtime.blockTimeoutStreak * 8
+    - runtime.noDataSessions * 3
     - runtime.penaltyPoints * 5
     - runtime.sessionsFailed * 2
     - activePenalty;
 
-  const ipv6Bonus = (state.runtimePreferIpv6 && peer.family === 'ipv6') ? 6 : 0;
-  const ipv4Penalty = (state.runtimePreferIpv6 && peer.family === 'ipv4') ? 2 : 0;
+  const ipv6Bonus = (state.runtimePreferIpv6 && peer.family === 'ipv6') ? 10 : 0;
+  const ipv4Penalty = (state.runtimePreferIpv6 && peer.family === 'ipv4') ? 4 : 0;
   return base + ipv6Bonus - ipv4Penalty;
+}
+
+function computeAdaptivePipelineDepth(context, runtime, session, pieceWork) {
+  const base = toPositiveInt(context.options.downloadPipelineDepth, 8);
+  const minDepthRaw = toPositiveInt(
+    context.options.downloadPipelineDepthMin,
+    Math.max(4, Math.floor(base / 2))
+  );
+  const maxDepthRaw = toPositiveInt(
+    context.options.downloadPipelineDepthMax,
+    Math.max(base, Math.min(64, base * 3))
+  );
+  const minDepth = Math.max(1, minDepthRaw);
+  const maxDepth = Math.max(minDepth, maxDepthRaw);
+
+  let depth = base;
+  if ((runtime.verifiedPieces || 0) >= 2 || (runtime.verifiedBytes || 0) >= (1024 * 1024)) depth += 4;
+  if ((runtime.sessionsSucceeded || 0) >= 3) depth += 2;
+  if ((session.verifiedPieces || 0) > 0) depth += 2;
+  if ((session.blocksReceived || 0) >= 64) depth += 2;
+  if (pieceWork && pieceWork.receivedBytes > 0) depth += 2;
+  if ((runtime.noDataSessions || 0) > 0) depth -= 2;
+  if ((runtime.blockTimeoutStreak || 0) > 0) depth -= (runtime.blockTimeoutStreak * 3);
+  if ((session.blockTimeouts || 0) > 0) depth -= (session.blockTimeouts * 4);
+  if ((context.state.activeDownloadPeers || 0) <= 2) depth += 2;
+  if ((context.state.activeDownloadPeers || 0) >= 8) depth -= 1;
+
+  return clampInt(depth, minDepth, maxDepth);
+}
+
+function computePeerIdleGraceCycles(context, runtime, session) {
+  const base = toPositiveInt(context.options.peerIdleGraceCycles, 6);
+  let cycles = base;
+
+  if ((runtime.verifiedPieces || 0) > 0 || (runtime.downloadedBytes || 0) >= (256 * 1024)) cycles += 4;
+  if ((runtime.verifiedPieces || 0) >= 4 || (runtime.verifiedBytes || 0) >= (2 * 1024 * 1024)) cycles += 4;
+  if ((session.blocksReceived || 0) >= 32) cycles += 2;
+  if (context.pieceWorkMap.size > 0) cycles += 2;
+  if ((runtime.blockTimeoutStreak || 0) > 0) cycles -= Math.min(6, runtime.blockTimeoutStreak * 2);
+
+  return clampInt(cycles, 2, 24);
 }
 
 function pickNextPiece(context, peer) {
@@ -266,23 +348,25 @@ function pickNextPiece(context, peer) {
   } = context;
 
   let partialCandidate = -1;
-  let partialRemainingBlocks = Number.MAX_SAFE_INTEGER;
-  let partialProgressBytes = -1;
+  let partialScore = Number.NEGATIVE_INFINITY;
+  const now = Date.now();
 
   for (const [index, work] of pieceWorkMap.entries()) {
     if (completed[index]) continue;
     if (inflightPieces.has(index)) continue;
     if (!peer.hasPiece(index)) continue;
+    if (work.receivedBytes <= 0) continue;
 
     const remainingBlocks = work.totalBlocks - work.receivedOffsets.size;
     if (remainingBlocks <= 0) continue;
 
-    const betterRemaining = remainingBlocks < partialRemainingBlocks;
-    const betterBytes = remainingBlocks === partialRemainingBlocks && work.receivedBytes > partialProgressBytes;
-    if (betterRemaining || betterBytes) {
+    const completionRatio = work.receivedBytes / Math.max(1, work.size);
+    const agePenalty = Math.min(120, Math.floor((now - work.lastTouchedAt) / 1000));
+    const candidateScore = Math.floor(completionRatio * 1000) - (remainingBlocks * 40) - agePenalty;
+
+    if (candidateScore > partialScore) {
       partialCandidate = index;
-      partialRemainingBlocks = remainingBlocks;
-      partialProgressBytes = work.receivedBytes;
+      partialScore = candidateScore;
     }
   }
 
@@ -387,6 +471,10 @@ function prioritizePeersByFamily(peers, preferIpv6) {
   }
 
   return [...preferred, ...fallback];
+}
+
+function defaultMetadataBootstrapTrackers(netProfile) {
+  return netProfile === 'cn' ? PUBLIC_TRACKER_BOOTSTRAP_CN : PUBLIC_TRACKER_BOOTSTRAP_DEFAULT;
 }
 
 function buildTransportPlan(peer, options, runtimeHints = {}) {
@@ -642,7 +730,11 @@ async function resolveMetadataFromMagnet(options, peerId, logger, state, emitMet
       metadataTrackers,
       trackerParams,
       options.metadataTrackerTimeoutMs,
-      { preferIpv6: options.preferIpv6 === true }
+      {
+        preferIpv6: options.preferIpv6 === true,
+        announceIpv4: options.trackerAnnounceIpv4,
+        announceIpv6: options.trackerAnnounceIpv6,
+      }
     );
     trackerPeers = announced.peers;
     trackerResults = announced.results;
@@ -907,6 +999,8 @@ async function downloadFromPeer(peerInfo, context) {
     verifiedBytes: 0,
     verifiedPieces: 0,
     blocksReceived: 0,
+    blockTimeouts: 0,
+    maxPipelineDepth: 0,
     handshakeSeen: false,
     bitfieldSeen: false,
     unchokeSeen: false,
@@ -917,6 +1011,8 @@ async function downloadFromPeer(peerInfo, context) {
     target.verifiedBytes += delta.verifiedBytes || 0;
     target.verifiedPieces += delta.verifiedPieces || 0;
     target.blocksReceived += delta.blocksReceived || 0;
+    target.blockTimeouts += delta.blockTimeouts || 0;
+    target.maxPipelineDepth = Math.max(target.maxPipelineDepth || 0, delta.maxPipelineDepth || 0);
     target.handshakeSeen = target.handshakeSeen || delta.handshakeSeen === true;
     target.bitfieldSeen = target.bitfieldSeen || delta.bitfieldSeen === true;
     target.unchokeSeen = target.unchokeSeen || delta.unchokeSeen === true;
@@ -942,6 +1038,8 @@ async function downloadFromPeer(peerInfo, context) {
       verifiedBytes: 0,
       verifiedPieces: 0,
       blocksReceived: 0,
+      blockTimeouts: 0,
+      maxPipelineDepth: 0,
       handshakeSeen: false,
       bitfieldSeen: false,
       unchokeSeen: false,
@@ -1094,13 +1192,17 @@ async function downloadFromPeer(peerInfo, context) {
         pieceWork.lastTouchedAt = Date.now();
 
         try {
+          const pipelineDepth = computeAdaptivePipelineDepth(context, context.peerRuntime || {}, session, pieceWork);
+          context.state.pipelineDepth = pipelineDepth;
+          session.maxPipelineDepth = Math.max(session.maxPipelineDepth || 0, pipelineDepth);
+
           // eslint-disable-next-line no-await-in-loop
           const piece = await peer.downloadPiece(pieceIndex, size, {
             blockSize: context.options.blockSize,
             timeoutMs: context.options.timeoutMs,
             blockTimeoutMs: context.options.downloadBlockTimeoutMs,
             unchokeTimeoutMs: context.options.downloadUnchokeTimeoutMs,
-            pipelineDepth: context.options.downloadPipelineDepth,
+            pipelineDepth,
             pieceBuffer: pieceWork.buffer,
             receivedBlockOffsets: pieceWork.receivedOffsets,
             shouldStop: () => typeof context.options.shouldStop === 'function' && context.options.shouldStop(),
@@ -1123,6 +1225,12 @@ async function downloadFromPeer(peerInfo, context) {
                 }
               }
               context.emitStatus();
+            },
+            onBlockTimeout: (details = {}) => {
+              session.blockTimeouts += 1;
+              if (typeof context.onPeerSignal === 'function') {
+                context.onPeerSignal('block-timeout', peerInfo, details);
+              }
             },
           });
 
@@ -1164,7 +1272,11 @@ async function downloadFromPeer(peerInfo, context) {
           pieceWork.lastTouchedAt = Date.now();
 
           const isCorrupted = String(err.message || '').includes('SHA1 mismatch');
-          if (isCorrupted || pieceWork.failures >= context.options.partialPieceMaxFailures) {
+          const maxFailures = pieceWork.receivedBytes > 0
+            ? (context.options.partialPieceMaxFailures + 2)
+            : Math.max(2, Math.floor(context.options.partialPieceMaxFailures / 2));
+
+          if (isCorrupted || pieceWork.failures >= maxFailures) {
             if (pieceWork.receivedBytes > 0) {
               context.state.partialPieceBytes = Math.max(0, context.state.partialPieceBytes - pieceWork.receivedBytes);
               context.state.inflightBytes = context.state.partialPieceBytes;
@@ -1224,11 +1336,22 @@ function defaultOptions(input = {}) {
     : 6;
   const netProfile = normalizeNetProfile(input.netProfile);
   const profileIsCn = netProfile === 'cn';
+  const downloadPipelineDepthBase = Number.isInteger(input.downloadPipelineDepth) && input.downloadPipelineDepth > 0
+    ? input.downloadPipelineDepth
+    : Math.max(8, Math.min(24, maxPeerConcurrency * 2));
+  const downloadPipelineDepthMinRaw = Number.isInteger(input.downloadPipelineDepthMin) && input.downloadPipelineDepthMin > 0
+    ? input.downloadPipelineDepthMin
+    : Math.max(4, Math.floor(downloadPipelineDepthBase / 2));
+  const downloadPipelineDepthMaxRaw = Number.isInteger(input.downloadPipelineDepthMax) && input.downloadPipelineDepthMax > 0
+    ? input.downloadPipelineDepthMax
+    : Math.max(downloadPipelineDepthBase, Math.min(64, downloadPipelineDepthBase * 3));
+  const downloadPipelineDepthMin = Math.max(1, downloadPipelineDepthMinRaw);
+  const downloadPipelineDepthMax = Math.max(downloadPipelineDepthMin, downloadPipelineDepthMaxRaw);
 
   const metadataBootstrapTrackers = dedupeTrackerURLs(
     Array.isArray(input.metadataBootstrapTrackers) && input.metadataBootstrapTrackers.length > 0
       ? input.metadataBootstrapTrackers
-      : PUBLIC_TRACKER_BOOTSTRAP
+      : defaultMetadataBootstrapTrackers(netProfile)
   );
 
   return {
@@ -1257,9 +1380,9 @@ function defaultOptions(input = {}) {
     utpRetransmitTimeoutMs: Number.isInteger(input.utpRetransmitTimeoutMs) && input.utpRetransmitTimeoutMs > 0
       ? input.utpRetransmitTimeoutMs
       : 900,
-    downloadPipelineDepth: Number.isInteger(input.downloadPipelineDepth) && input.downloadPipelineDepth > 0
-      ? input.downloadPipelineDepth
-      : Math.max(8, Math.min(24, maxPeerConcurrency * 2)),
+    downloadPipelineDepth: downloadPipelineDepthBase,
+    downloadPipelineDepthMin,
+    downloadPipelineDepthMax,
     downloadBlockTimeoutMs: Number.isInteger(input.downloadBlockTimeoutMs) && input.downloadBlockTimeoutMs > 0
       ? input.downloadBlockTimeoutMs
       : Math.min(timeoutMs, profileIsCn ? 6000 : 8000),
@@ -1313,6 +1436,8 @@ function defaultOptions(input = {}) {
       ? input.metadataTrackerBootstrapMin
       : (profileIsCn ? 4 : 2),
     metadataBootstrapTrackers,
+    trackerAnnounceIpv4: typeof input.trackerAnnounceIpv4 === 'string' ? input.trackerAnnounceIpv4.trim() : '',
+    trackerAnnounceIpv6: typeof input.trackerAnnounceIpv6 === 'string' ? input.trackerAnnounceIpv6.trim() : '',
   };
 }
 
@@ -1508,7 +1633,6 @@ async function downloadTorrent(inputOptions = {}) {
 
     const cleanupStalePieceWork = () => {
       const now = Date.now();
-      const staleAgeMs = 4 * 60 * 1000;
 
       for (const [index, work] of pieceWorkMap.entries()) {
         if (completed[index]) {
@@ -1516,8 +1640,12 @@ async function downloadTorrent(inputOptions = {}) {
           continue;
         }
 
+        const staleAgeMs = work.receivedBytes > 0 ? (6 * 60 * 1000) : (90 * 1000);
+        const maxFailures = work.receivedBytes > 0
+          ? (options.partialPieceMaxFailures + 2)
+          : Math.max(2, Math.floor(options.partialPieceMaxFailures / 2));
         const stale = (now - work.lastTouchedAt) > staleAgeMs;
-        if (!stale && work.failures < options.partialPieceMaxFailures) continue;
+        if (!stale && work.failures < maxFailures) continue;
 
         if (work.receivedBytes > 0) {
           state.partialPieceBytes = Math.max(0, state.partialPieceBytes - work.receivedBytes);
@@ -1595,7 +1723,11 @@ async function downloadTorrent(inputOptions = {}) {
           meta.trackers,
           trackerParams,
           options.timeoutMs,
-          { preferIpv6: options.preferIpv6 === true || state.runtimePreferIpv6 === true }
+          {
+            preferIpv6: options.preferIpv6 === true || state.runtimePreferIpv6 === true,
+            announceIpv4: options.trackerAnnounceIpv4,
+            announceIpv6: options.trackerAnnounceIpv6,
+          }
         );
         trackerPeers = normalizePeerSet(announced.peers, 'tracker');
         trackerHistory = trackerHistory.concat(announced.results);
@@ -1631,6 +1763,7 @@ async function downloadTorrent(inputOptions = {}) {
       state.peerInventoryBySource = summarizePeersBy(peers, (peer) => peer.source || 'unknown');
       state.peerInventoryByFamily = summarizePeersBy(peers, (peer) => peer.family || 'unknown');
       state.runtimePreferIpv6 = shouldPreferIpv6(options, state);
+      peers = prioritizePeersByFamily(peers, state.runtimePreferIpv6);
       cleanupStalePieceWork();
       refreshRuntimeStatus();
       emitStatus(meta, completed, progressPath);
@@ -1645,6 +1778,7 @@ async function downloadTorrent(inputOptions = {}) {
           state.peerInventoryBySource = summarizePeersBy(peers, (peer) => peer.source || 'unknown');
           state.peerInventoryByFamily = summarizePeersBy(peers, (peer) => peer.family || 'unknown');
           state.runtimePreferIpv6 = shouldPreferIpv6(options, state);
+          peers = prioritizePeersByFamily(peers, state.runtimePreferIpv6);
           cleanupStalePieceWork();
           refreshRuntimeStatus();
           emitStatus(meta, completed, progressPath);
@@ -1673,7 +1807,8 @@ async function downloadTorrent(inputOptions = {}) {
 
       const buildRoundQueue = (candidatePeers) => {
         const now = Date.now();
-        const scored = candidatePeers.map((peer) => {
+        const rankedCandidates = prioritizePeersByFamily(candidatePeers, state.runtimePreferIpv6);
+        const scored = rankedCandidates.map((peer) => {
           const runtime = ensurePeerRuntime(peerRuntimeMap, peer);
           const score = peerPriorityScore(peer, runtime, state, now);
           return {
@@ -1686,11 +1821,12 @@ async function downloadTorrent(inputOptions = {}) {
 
         const ordered = scored.sort((a, b) => {
           if (a.penalized !== b.penalized) return a.penalized ? 1 : -1;
-          if (a.score !== b.score) return b.score - a.score;
           if (state.runtimePreferIpv6) {
-            if (a.peer.family === 'ipv6' && b.peer.family !== 'ipv6') return -1;
-            if (b.peer.family === 'ipv6' && a.peer.family !== 'ipv6') return 1;
+            const aRank = a.peer.family === 'ipv6' ? 0 : 1;
+            const bRank = b.peer.family === 'ipv6' ? 0 : 1;
+            if (aRank !== bRank) return aRank - bRank;
           }
+          if (a.score !== b.score) return b.score - a.score;
           return 0;
         });
 
@@ -1775,17 +1911,29 @@ async function downloadTorrent(inputOptions = {}) {
             addDiscoveredPeers,
             emitStatus: () => emitStatus(meta, completed, progressPath),
             shouldHoldPeer: (_peerInfo, session, idleCycles) => {
-              if (idleCycles >= options.peerIdleGraceCycles) return false;
+              const graceCycles = computePeerIdleGraceCycles({
+                options,
+                pieceWorkMap,
+              }, runtime, session || {});
+              if (idleCycles >= graceCycles) return false;
+
+              const remainingPieces = Math.max(0, meta.pieceCount - countCompleted(completed));
               const hasQualitySignal = runtime.verifiedPieces > 0
                 || (session && session.verifiedPieces > 0)
                 || (session && session.downloadedBytes > 0)
                 || (session && session.handshakeSeen && session.unchokeSeen);
-              return hasQualitySignal && inflightPieces.size > 0;
+              if (!hasQualitySignal) return false;
+
+              const inEndgame = remainingPieces <= Math.max(2, options.maxPeerConcurrency * 2);
+              return inflightPieces.size > 0 || pieceWorkMap.size > 0 || inEndgame;
             },
             onPeerSignal: (signal) => {
               if (signal === 'handshake') runtime.handshakeSeen += 1;
               if (signal === 'bitfield') runtime.bitfieldSeen += 1;
               if (signal === 'unchoke') runtime.unchokeSeen += 1;
+              if (signal === 'block-timeout') {
+                runtime.blockTimeoutStreak += 1;
+              }
             },
             onPeerRequestState: (_peerInfo, inFlight) => {
               const safeInFlight = Number.isInteger(inFlight) && inFlight >= 0 ? inFlight : 0;
@@ -1835,8 +1983,13 @@ async function downloadTorrent(inputOptions = {}) {
             runtime.blocksReceived += downloadResult.blocksReceived || 0;
             runtime.verifiedBytes += downloadResult.verifiedBytes || 0;
             runtime.verifiedPieces += downloadResult.verifiedPieces || 0;
-            runtime.penaltyPoints = Math.max(0, runtime.penaltyPoints - 2);
+            runtime.penaltyPoints = Math.max(0, runtime.penaltyPoints - 3);
             runtime.penaltyUntil = 0;
+            if ((downloadResult.blockTimeouts || 0) === 0) {
+              runtime.blockTimeoutStreak = Math.max(0, runtime.blockTimeoutStreak - 2);
+            } else {
+              runtime.blockTimeoutStreak = Math.max(0, runtime.blockTimeoutStreak - 1);
+            }
             runtime.lastSuccessAt = Date.now();
             bumpCounter(state.peerSuccessByFamily, peer.family || 'unknown');
           } else {
@@ -1862,7 +2015,14 @@ async function downloadTorrent(inputOptions = {}) {
           if (isStopRequestedError(err)) throw err;
 
           const failureClass = classifyPeerFailure(err);
-          const penalty = penaltyForFailure(failureClass);
+          if (failureClass === 'block-timeout') runtime.blockTimeoutStreak += 1;
+          else if (failureClass === 'timeout' || failureClass === 'peer-timeout' || failureClass === 'unchoke-timeout') {
+            runtime.blockTimeoutStreak = Math.max(0, runtime.blockTimeoutStreak - 1);
+          } else {
+            runtime.blockTimeoutStreak = 0;
+          }
+
+          const penalty = penaltyForFailure(failureClass, runtime);
           runtime.sessionsFailed += 1;
           runtime.lastFailureClass = failureClass;
           runtime.lastFailureAt = Date.now();
@@ -1929,6 +2089,8 @@ async function downloadTorrent(inputOptions = {}) {
             event: 'completed',
           }, options.timeoutMs, {
             preferIpv6: options.preferIpv6 === true || state.runtimePreferIpv6 === true,
+            announceIpv4: options.trackerAnnounceIpv4,
+            announceIpv6: options.trackerAnnounceIpv6,
           });
         } catch (_) {
           // best effort only

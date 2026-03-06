@@ -15,6 +15,8 @@ const {
   parseCompactPeers,
   parseCompactPeers6,
   parseUdpAnnouncePeers,
+  buildHttpAnnounceURL,
+  resolveAnnounceAddressHints,
   dedupePeers,
 } = require('./tracker');
 const { PeerClient, buildHandshake, bitfieldHasPiece } = require('./peer');
@@ -218,6 +220,30 @@ async function runOfflineModuleTests(tempRoot, log) {
 
   const fakeInfoHash = sha1(Buffer.from('offline-info-hash', 'utf8'));
   const fakePeerId = Buffer.from('-ST0001-OFFLINE-PEER1', 'utf8').subarray(0, 20);
+
+  const explicitHints = resolveAnnounceAddressHints({
+    ipv4: '198.51.100.9',
+    ipv6: '2001:db8::9',
+  });
+  assert(explicitHints.ipv4 === '198.51.100.9', 'announce hints ipv4 mismatch');
+  assert(explicitHints.ipv6 === '2001:db8::9', 'announce hints ipv6 mismatch');
+
+  const announceUrl = buildHttpAnnounceURL('https://tracker.example.com/announce', {
+    infoHash: fakeInfoHash,
+    peerId: fakePeerId,
+    port: 6881,
+    uploaded: 0,
+    downloaded: 0,
+    left: 1024,
+    event: 'started',
+    ipv4: '198.51.100.9',
+    ipv6: '2001:db8::9',
+  }, {
+    preferIpv6: true,
+  });
+  assert(announceUrl.searchParams.get('ipv4') === '198.51.100.9', 'http announce ipv4 param mismatch');
+  assert(announceUrl.searchParams.get('ipv6') === '2001:db8::9', 'http announce ipv6 param mismatch');
+  assert(announceUrl.searchParams.get('ip') === '2001:db8::9', 'http announce preferred ip mismatch');
   const handshake = buildHandshake(fakeInfoHash, fakePeerId);
   assert(handshake.length === 68, 'handshake length mismatch');
   assert(handshake.readUInt8(0) === 19, 'handshake pstrlen mismatch');
@@ -600,18 +626,27 @@ function createMockUtpPeerServer({ content, infoHash, pieceLength }) {
   });
 }
 
-function createMockHttpTracker(compactPeers) {
+function createMockHttpTracker(compactPeers, options = {}) {
+  const compactPeers6 = Buffer.isBuffer(options.compactPeers6) ? options.compactPeers6 : null;
+  let lastRequestURL = '';
+
   const server = http.createServer((req, res) => {
+    lastRequestURL = req.url || '';
     if (!req.url || !req.url.startsWith('/announce')) {
       res.writeHead(404);
       res.end('not found');
       return;
     }
 
-    const body = encode({
+    const payload = {
       interval: 15,
       peers: compactPeers,
-    });
+    };
+    if (compactPeers6) {
+      payload.peers6 = compactPeers6;
+    }
+
+    const body = encode(payload);
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end(body);
   });
@@ -622,6 +657,7 @@ function createMockHttpTracker(compactPeers) {
       resolve({
         server,
         url: `http://127.0.0.1:${server.address().port}/announce`,
+        getLastRequestURL: () => lastRequestURL,
       });
     });
   });
@@ -693,7 +729,14 @@ async function runOptionalNetworkIntegration(meta, content, pieceLength, log) {
     cleanup.push(() => closeNetServer(peerServer));
 
     const compactPeer = makeCompactPeer('127.0.0.1', peerPort);
-    const { server: httpTracker, url: httpURL } = await createMockHttpTracker(compactPeer);
+    const compactPeer6 = makeCompactPeer6('2001:db8::1', peerPort);
+    const {
+      server: httpTracker,
+      url: httpURL,
+      getLastRequestURL,
+    } = await createMockHttpTracker(compactPeer, {
+      compactPeers6: compactPeer6,
+    });
     cleanup.push(() => closeNetServer(httpTracker));
 
     const { socket: udpTracker, url: udpURL } = await createMockUdpTracker(compactPeer);
@@ -709,9 +752,19 @@ async function runOptionalNetworkIntegration(meta, content, pieceLength, log) {
       downloaded: 0,
       left: meta.totalLength,
       event: 'started',
-    }, 3000);
+      ipv6: '2001:db8::9',
+    }, 3000, {
+      preferIpv6: true,
+      announceIpv6: '2001:db8::9',
+    });
 
     assert(announce.peers.some((peer) => peer.ip === '127.0.0.1' && peer.port === peerPort), 'tracker did not return mock peer');
+    assert(announce.peers.some((peer) => peer.family === 'ipv6'), 'tracker peers6 path did not yield ipv6 peer');
+    assert(announce.peers[0] && announce.peers[0].family === 'ipv6', 'preferIpv6 did not prioritize ipv6 peers');
+
+    const lastRequest = getLastRequestURL();
+    assert(lastRequest.includes('ipv6='), 'http tracker request missing ipv6 param');
+    assert(lastRequest.includes('ip='), 'http tracker request missing preferred ip param');
 
     const peerClient = new PeerClient({ ip: '127.0.0.1', port: peerPort }, {
       pieceCount: meta.pieceCount,

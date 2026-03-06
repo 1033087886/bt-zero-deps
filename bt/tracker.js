@@ -4,11 +4,13 @@ const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
 const dns = require('dns');
+const os = require('os');
 const { URL } = require('url');
 
 const { decode } = require('./bencode');
 const {
   detectIpFamily,
+  stripIPv6Brackets,
   normalizePeer,
   dedupeNormalizedPeers,
 } = require('./peer_utils');
@@ -244,11 +246,109 @@ function parseUdpAnnouncePeers(compact, tracker = {}) {
   });
 }
 
-function buildHttpAnnounceURL(trackerURL, params) {
+function stripZoneId(ip) {
+  if (typeof ip !== 'string') return '';
+  const index = ip.indexOf('%');
+  if (index === -1) return ip;
+  return ip.slice(0, index);
+}
+
+function normalizeAnnounceAddress(value, family = '') {
+  if (typeof value !== 'string') return '';
+  const cleaned = stripZoneId(stripIPv6Brackets(value).trim());
+  if (!cleaned) return '';
+  const detectedFamily = detectIpFamily(cleaned);
+  if (!family || family === detectedFamily) return cleaned;
+  return '';
+}
+
+function isPublicIpv4(ip) {
+  const parts = String(ip).split('.').map((item) => Number(item));
+  if (parts.length !== 4 || parts.some((item) => !Number.isInteger(item) || item < 0 || item > 255)) {
+    return false;
+  }
+
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a >= 224) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  return true;
+}
+
+function isGlobalIpv6(ip) {
+  const normalized = normalizeAnnounceAddress(ip, 'ipv6').toLowerCase();
+  if (!normalized || normalized === '::' || normalized === '::1') return false;
+
+  const firstText = normalized.split(':')[0] || '0';
+  const first = Number.parseInt(firstText, 16);
+  if (!Number.isInteger(first) || first < 0 || first > 0xffff) return false;
+
+  if ((first & 0xffc0) === 0xfe80) return false; // link-local fe80::/10
+  if ((first & 0xfe00) === 0xfc00) return false; // unique local fc00::/7
+  if ((first & 0xff00) === 0xff00) return false; // multicast ff00::/8
+  return true;
+}
+
+function discoverAnnounceAddressHints() {
+  const hints = {
+    ipv4: '',
+    ipv6: '',
+  };
+  const interfaces = os.networkInterfaces();
+
+  for (const records of Object.values(interfaces || {})) {
+    if (!Array.isArray(records)) continue;
+    for (const item of records) {
+      if (!item || item.internal) continue;
+      const address = typeof item.address === 'string' ? item.address : '';
+      const normalized = normalizeAnnounceAddress(address);
+      const family = detectIpFamily(normalized);
+      if (!normalized || family === 'unknown') continue;
+
+      if (!hints.ipv4 && family === 'ipv4' && isPublicIpv4(normalized)) {
+        hints.ipv4 = normalized;
+      }
+      if (!hints.ipv6 && family === 'ipv6' && isGlobalIpv6(normalized)) {
+        hints.ipv6 = normalized;
+      }
+
+      if (hints.ipv4 && hints.ipv6) return hints;
+    }
+  }
+
+  return hints;
+}
+
+function resolveAnnounceAddressHints(params = {}, options = {}) {
+  const hints = {
+    ipv4: normalizeAnnounceAddress(params.ipv4 || options.announceIpv4, 'ipv4'),
+    ipv6: normalizeAnnounceAddress(params.ipv6 || options.announceIpv6, 'ipv6'),
+  };
+
+  const genericIp = normalizeAnnounceAddress(params.ip || options.announceIp);
+  const genericFamily = detectIpFamily(genericIp);
+  if (!hints.ipv4 && genericFamily === 'ipv4') hints.ipv4 = genericIp;
+  if (!hints.ipv6 && genericFamily === 'ipv6') hints.ipv6 = genericIp;
+
+  if (!hints.ipv4 || !hints.ipv6) {
+    const discovered = discoverAnnounceAddressHints();
+    if (!hints.ipv4) hints.ipv4 = discovered.ipv4;
+    if (!hints.ipv6) hints.ipv6 = discovered.ipv6;
+  }
+
+  return hints;
+}
+
+function buildHttpAnnounceURL(trackerURL, params, options = {}) {
   const base = new URL(trackerURL);
   const numwant = Number.isInteger(params.numwant) && params.numwant > 0
     ? params.numwant
     : 80;
+  const addressHints = resolveAnnounceAddressHints(params, options);
   const query = [
     `info_hash=${percentEncodeBinary(params.infoHash)}`,
     `peer_id=${percentEncodeBinary(params.peerId)}`,
@@ -262,6 +362,19 @@ function buildHttpAnnounceURL(trackerURL, params) {
 
   if (params.event) {
     query.push(`event=${encodeURIComponent(params.event)}`);
+  }
+  if (addressHints.ipv4) {
+    query.push(`ipv4=${encodeURIComponent(addressHints.ipv4)}`);
+  }
+  if (addressHints.ipv6) {
+    query.push(`ipv6=${encodeURIComponent(addressHints.ipv6)}`);
+  }
+
+  const preferredIp = options.preferIpv6 === true
+    ? (addressHints.ipv6 || addressHints.ipv4)
+    : (addressHints.ipv4 || addressHints.ipv6);
+  if (preferredIp) {
+    query.push(`ip=${encodeURIComponent(preferredIp)}`);
   }
 
   base.search = query.join('&');
@@ -294,7 +407,7 @@ function httpGetBuffer(urlObject, timeoutMs) {
 }
 
 async function announceHttp(trackerURL, params, timeoutMs = 8000, options = {}) {
-  const urlObject = buildHttpAnnounceURL(trackerURL, params);
+  const urlObject = buildHttpAnnounceURL(trackerURL, params, options);
   const body = await httpGetBuffer(urlObject, timeoutMs);
 
   const response = decode(body);
@@ -309,13 +422,20 @@ async function announceHttp(trackerURL, params, timeoutMs = 8000, options = {}) 
     throw new Error(`HTTP tracker failure: ${fail}`);
   }
 
-  const peersV4 = normalizePeerList(response.peers, {
-    family: 'ipv4',
-    source: 'tracker',
-    transports: ['tcp', 'utp'],
-  });
+  const peersValue = response.peers;
+  const peersV4 = Buffer.isBuffer(peersValue)
+    ? normalizePeerList(peersValue, {
+      family: 'ipv4',
+      source: 'tracker',
+      transports: ['tcp', 'utp'],
+    })
+    : normalizePeerList(peersValue, {
+      source: 'tracker',
+      transports: ['tcp', 'utp'],
+    });
 
-  const peersV6 = normalizePeerList(response.peers6, {
+  const peers6Value = response.peers6 || response['peers 6'] || response.peers_ipv6 || response.peers6_compact;
+  const peersV6 = normalizePeerList(peers6Value, {
     family: 'ipv6',
     source: 'tracker',
     transports: ['tcp', 'utp'],
@@ -561,7 +681,7 @@ async function announceTrackers(trackers, params, timeoutMs = 8000, options = {}
   }
 
   return {
-    peers: dedupePeers(allPeers),
+    peers: prioritizePeersByFamily(dedupePeers(allPeers), options.preferIpv6 === true),
     results,
   };
 }
@@ -575,5 +695,7 @@ module.exports = {
   parseCompactPeers6,
   parseUdpAnnouncePeers,
   normalizePeerList,
+  buildHttpAnnounceURL,
+  resolveAnnounceAddressHints,
   dedupePeers,
 };
