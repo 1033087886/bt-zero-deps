@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BT Local Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="scene scene-a"></div>
+  <div class="scene scene-b"></div>
+
+  <main class="layout">
+    <header class="hero panel">
+      <div>
+        <h1>BT Local Studio</h1>
+        <p>Zero-dependency downloader with magnet, DHT, PEX and local status control.</p>
+      </div>
+      <div class="chip">Local only</div>
+    </header>
+
+    <section class="panel composer">
+      <h2>Add Task</h2>
+      <form id="createForm">
+        <div class="mode-row">
+          <label><input type="radio" name="inputMode" value="magnet" checked> Magnet</label>
+          <label><input type="radio" name="inputMode" value="torrent"> .torrent file</label>
+        </div>
+
+        <div id="magnetBlock" class="field-group">
+          <label for="magnetInput">Magnet URI</label>
+          <textarea id="magnetInput" rows="3" placeholder="magnet:?xt=urn:btih:..."></textarea>
+        </div>
+
+        <div id="torrentBlock" class="field-group hidden">
+          <label for="torrentInput">Torrent File</label>
+          <input id="torrentInput" type="file" accept=".torrent,application/x-bittorrent">
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="outDirInput">Output Directory</label>
+            <input id="outDirInput" type="text" placeholder="./downloads">
+          </div>
+          <div class="field-group checkbox-wrap">
+            <label><input id="autoStartInput" type="checkbox" checked> Auto start</label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="createBtn">Create Task</button>
+          <span id="createError" class="error"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="workspace">
+      <section class="panel list-pane">
+        <div class="head-row">
+          <h2>Tasks</h2>
+          <button id="refreshBtn" class="ghost">Refresh</button>
+        </div>
+        <div id="taskList" class="task-list"></div>
+      </section>
+
+      <section class="panel detail-pane">
+        <div class="head-row">
+          <h2>Task Detail</h2>
+          <div class="controls">
+            <button id="startBtn" class="ghost">Start</button>
+            <button id="stopBtn" class="ghost">Stop</button>
+            <button id="resumeBtn" class="ghost">Resume</button>
+          </div>
+        </div>
+
+        <div id="emptyDetail" class="muted">Select a task to view details.</div>
+
+        <div id="detailContent" class="hidden">
+          <div class="metrics" id="metricCards"></div>
+
+          <div class="subpanel">
+            <h3>Files</h3>
+            <div id="fileList" class="file-list"></div>
+          </div>
+
+          <div class="subpanel">
+            <h3>Output Directory</h3>
+            <div id="outputDir" class="mono"></div>
+          </div>
+
+          <div class="subpanel">
+            <h3>Recent Logs</h3>
+            <pre id="logBox" class="log-box"></pre>
+          </div>
+
+          <div id="detailError" class="error"></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

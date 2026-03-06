@@ -162,6 +162,15 @@ function decode(input) {
   return decodeNode(input).value;
 }
 
+function decodePrefixNode(input) {
+  const parser = new BencodeParser(input);
+  const node = parser.parseNode();
+  return {
+    node,
+    offset: parser.offset,
+  };
+}
+
 function encode(value) {
   if (Buffer.isBuffer(value)) {
     return Buffer.concat([
@@ -222,6 +231,7 @@ function encode(value) {
 module.exports = {
   BencodeParser,
   decodeNode,
+  decodePrefixNode,
   decode,
   encode,
 };

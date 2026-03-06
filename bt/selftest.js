@@ -8,12 +8,15 @@ const net = require('net');
 const dgram = require('dgram');
 const crypto = require('crypto');
 
-const { encode, decode } = require('./bencode');
+const { encode, decode, decodePrefixNode } = require('./bencode');
 const { parseTorrentFile } = require('./torrent');
 const { announceTrackers, parseCompactPeers, dedupePeers } = require('./tracker');
 const { PeerClient, buildHandshake, bitfieldHasPiece } = require('./peer');
 const { TorrentStorage } = require('./storage');
 const { ProgressStore } = require('./progress');
+const { parseMagnetURI } = require('./magnet');
+const { parseNodesCompact } = require('./dht');
+const { buildPacket, parsePacket, UTP_TYPE_SYN } = require('./utp');
 
 function assert(condition, message) {
   if (!condition) {
@@ -74,6 +77,11 @@ async function runOfflineModuleTests(tempRoot, log) {
   assert(decoded.a.toString('utf8') === 'hello', 'bencode bytes value mismatch');
   assert(decoded.b === 42, 'bencode integer value mismatch');
 
+  const prefixPayload = Buffer.concat([encode({ x: 1 }), Buffer.from('tail')]);
+  const prefixNode = decodePrefixNode(prefixPayload);
+  assert(prefixNode.node.value.x === 1, 'bencode prefix decode value mismatch');
+  assert(prefixNode.offset > 0 && prefixNode.offset < prefixPayload.length, 'bencode prefix decode offset mismatch');
+
   // 2) tracker/peer utility helpers
   const compact = Buffer.concat([
     makeCompactPeer('127.0.0.1', 6881),
@@ -84,6 +92,26 @@ async function runOfflineModuleTests(tempRoot, log) {
   assert(parsedPeers.length === 3, 'compact peer parse length mismatch');
   const uniquePeers = dedupePeers(parsedPeers);
   assert(uniquePeers.length === 2, 'peer dedupe mismatch');
+
+  const magnet = parseMagnetURI('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.example.com:80/announce');
+  assert(magnet.infoHashHex === '0123456789abcdef0123456789abcdef01234567', 'magnet infohash parse mismatch');
+  assert(magnet.trackers.length === 1, 'magnet tracker parse mismatch');
+
+  const synPacket = buildPacket(UTP_TYPE_SYN, 500, 7, 0);
+  const synParsed = parsePacket(synPacket);
+  assert(synParsed.type === UTP_TYPE_SYN, 'uTP packet type mismatch');
+  assert(synParsed.connectionId === 500, 'uTP connection id mismatch');
+  assert(synParsed.seqNr === 7, 'uTP seq mismatch');
+
+  const compactNode = Buffer.alloc(26);
+  compactNode.writeUInt16BE(0x0102, 0);
+  compactNode[20] = 1;
+  compactNode[21] = 2;
+  compactNode[22] = 3;
+  compactNode[23] = 4;
+  compactNode.writeUInt16BE(6881, 24);
+  const dhtNodes = parseNodesCompact(compactNode);
+  assert(dhtNodes.length === 1 && dhtNodes[0].host === '1.2.3.4', 'dht compact node parse mismatch');
 
   const fakeInfoHash = sha1(Buffer.from('offline-info-hash', 'utf8'));
   const fakePeerId = Buffer.from('-ST0001-OFFLINE-PEER1', 'utf8').subarray(0, 20);

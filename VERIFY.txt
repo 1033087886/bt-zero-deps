@@ -1,20 +1,16 @@
-Verification log (2026-03-06 03:57:41 UTC)
+Verification log (2026-03-06)
 
-1) Syntax check
-   Command:
-   node --check server.js && \
-   node --check bt.js && \
-   node --check bt/bencode.js && \
-   node --check bt/torrent.js && \
-   node --check bt/tracker.js && \
-   node --check bt/peer.js && \
-   node --check bt/storage.js && \
-   node --check bt/progress.js && \
-   node --check bt/selftest.js
+1) Syntax checks
+   Commands:
+   node --check server.js
+   node --check ui.js
+   node --check bt.js
+   for f in bt/*.js; do node --check "$f"; done
+   node --check ui/app.js
 
-   Result: PASS (exit code 0)
+   Result: PASS (all exit code 0)
 
-2) Local module self-test (synthetic/no real copyrighted payload)
+2) Local self-test (synthetic payload only)
    Command:
    node bt.js --self-test
 
@@ -25,6 +21,47 @@ Verification log (2026-03-06 03:57:41 UTC)
 
    Result: PASS (exit code 0)
 
+3) Offline protocol smoke checks (magnet/DHT/uTP parser)
+   Command:
+   node - <<'EOF_JS'
+   'use strict';
+   const assert = require('assert');
+   const { parseMagnetURI } = require('./bt/magnet');
+   const { parseNodesCompact } = require('./bt/dht');
+   const { buildPacket, parsePacket } = require('./bt/utp');
+   const magnet = parseMagnetURI('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.example.com:80/announce');
+   assert.strictEqual(magnet.infoHashHex, '0123456789abcdef0123456789abcdef01234567');
+   const packet = buildPacket(4, 100, 7, 0);
+   const parsed = parsePacket(packet);
+   assert.strictEqual(parsed.type, 4);
+   const nodes = Buffer.alloc(26);
+   nodes[20] = 1; nodes[21] = 2; nodes[22] = 3; nodes[23] = 4;
+   nodes.writeUInt16BE(6881, 24);
+   const parsedNodes = parseNodesCompact(nodes);
+   assert.strictEqual(parsedNodes[0].host, '1.2.3.4');
+   console.log('offline protocol checks ok');
+   EOF_JS
+
+   Output:
+   offline protocol checks ok
+
+   Result: PASS (exit code 0)
+
+4) Web UI entry usage check
+   Command:
+   node ui.js --help
+
+   Result: PASS (exit code 0)
+
+5) Web UI bind behavior under sandbox restriction
+   Command:
+   node ui.js --port 3031
+
+   Output:
+   Unable to listen on 127.0.0.1:3031: EPERM. Environment may block local bind/listen.
+
+   Result: Expected failure in sandbox (exit code 1)
+
 Notes:
-- The sandbox blocks local socket bind/listen (`EPERM`), so tracker/peer socket integration test is auto-skipped here.
-- In a normal local environment, the same self-test will additionally run in-process HTTP/UDP tracker + peer integration checks using synthetic payload data only.
+- This sandbox denies local listen/bind (`EPERM`), so full tracker/peer/UI runtime networking cannot be fully exercised here.
+- In a normal local environment, the same commands should allow real local UI serving and full network integration paths.

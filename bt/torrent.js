@@ -18,10 +18,10 @@ function toInt(value, fieldName) {
   return value;
 }
 
-function normalizeTrackers(root) {
+function normalizeTrackers(root, extraTrackers = []) {
   const trackers = [];
 
-  if (root.announce) {
+  if (root && root.announce) {
     try {
       trackers.push(toUtf8(root.announce, 'announce'));
     } catch (_) {
@@ -29,7 +29,7 @@ function normalizeTrackers(root) {
     }
   }
 
-  const announceList = root['announce-list'];
+  const announceList = root ? root['announce-list'] : undefined;
   if (Array.isArray(announceList)) {
     for (const tier of announceList) {
       if (!Array.isArray(tier)) continue;
@@ -39,6 +39,14 @@ function normalizeTrackers(root) {
         } catch (_) {
           // Ignore malformed tracker entries
         }
+      }
+    }
+  }
+
+  if (Array.isArray(extraTrackers)) {
+    for (const tracker of extraTrackers) {
+      if (typeof tracker === 'string' && tracker.trim()) {
+        trackers.push(tracker.trim());
       }
     }
   }
@@ -95,27 +103,11 @@ function parseFileEntries(info, torrentName) {
   };
 }
 
-function parseTorrentFile(torrentPath) {
-  const absPath = path.resolve(torrentPath);
-  const raw = fs.readFileSync(absPath);
-  const rootNode = decodeNode(raw);
-
-  if (rootNode.type !== 'dict') {
-    throw new Error('Torrent root must be a bencode dictionary');
-  }
-
-  const root = rootNode.value;
-  const infoEntry = rootNode.items.find((entry) => entry.key === 'info');
-  if (!infoEntry) {
-    throw new Error('Torrent missing info dictionary');
-  }
-
-  const info = root.info;
+function parseInfoDict(info, infoRaw) {
   if (!info || typeof info !== 'object' || Array.isArray(info)) {
     throw new Error('Invalid info dictionary');
   }
 
-  const infoRaw = raw.subarray(infoEntry.valueNode.start, infoEntry.valueNode.end);
   const infoHash = crypto.createHash('sha1').update(infoRaw).digest();
   const infoHashHex = infoHash.toString('hex');
 
@@ -141,11 +133,9 @@ function parseTorrentFile(torrentPath) {
   }
 
   return {
-    torrentPath: absPath,
-    raw,
     infoHash,
     infoHashHex,
-    infoRaw,
+    infoRaw: Buffer.from(infoRaw),
     name,
     pieceLength,
     pieceHashes,
@@ -153,14 +143,78 @@ function parseTorrentFile(torrentPath) {
     files,
     totalLength,
     isMultiFile,
-    trackers: normalizeTrackers(root),
-    createdBy: root['created by'] ? toUtf8(root['created by'], 'created by') : '',
-    creationDate: typeof root['creation date'] === 'number' ? root['creation date'] : null,
-    comment: root.comment ? toUtf8(root.comment, 'comment') : '',
     isPrivate: info.private === 1,
   };
 }
 
+function parseTorrentBuffer(raw, options = {}) {
+  const rawBuffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  const rootNode = decodeNode(rawBuffer);
+
+  if (rootNode.type !== 'dict') {
+    throw new Error('Torrent root must be a bencode dictionary');
+  }
+
+  const root = rootNode.value;
+  const infoEntry = rootNode.items.find((entry) => entry.key === 'info');
+  if (!infoEntry || !infoEntry.valueNode || infoEntry.valueNode.type !== 'dict') {
+    throw new Error('Torrent missing info dictionary');
+  }
+
+  const infoRaw = rawBuffer.subarray(infoEntry.valueNode.start, infoEntry.valueNode.end);
+  const infoMeta = parseInfoDict(infoEntry.valueNode.value, infoRaw);
+
+  let createdBy = '';
+  let comment = '';
+  try {
+    if (root['created by']) createdBy = toUtf8(root['created by'], 'created by');
+  } catch (_) {
+    createdBy = '';
+  }
+  try {
+    if (root.comment) comment = toUtf8(root.comment, 'comment');
+  } catch (_) {
+    comment = '';
+  }
+
+  return {
+    torrentPath: options.torrentPath ? path.resolve(options.torrentPath) : '',
+    raw: rawBuffer,
+    ...infoMeta,
+    trackers: normalizeTrackers(root, options.trackers || []),
+    createdBy,
+    creationDate: typeof root['creation date'] === 'number' ? root['creation date'] : null,
+    comment,
+  };
+}
+
+function parseInfoDictBuffer(infoRaw, options = {}) {
+  const infoBuffer = Buffer.isBuffer(infoRaw) ? infoRaw : Buffer.from(infoRaw);
+  const infoNode = decodeNode(infoBuffer);
+  if (infoNode.type !== 'dict') {
+    throw new Error('Magnet metadata info must be a bencode dictionary');
+  }
+
+  const infoMeta = parseInfoDict(infoNode.value, infoBuffer);
+  return {
+    torrentPath: options.torrentPath ? path.resolve(options.torrentPath) : '',
+    raw: null,
+    ...infoMeta,
+    trackers: normalizeTrackers({}, options.trackers || []),
+    createdBy: '',
+    creationDate: null,
+    comment: '',
+  };
+}
+
+function parseTorrentFile(torrentPath) {
+  const absPath = path.resolve(torrentPath);
+  const raw = fs.readFileSync(absPath);
+  return parseTorrentBuffer(raw, { torrentPath: absPath });
+}
+
 module.exports = {
   parseTorrentFile,
+  parseTorrentBuffer,
+  parseInfoDictBuffer,
 };

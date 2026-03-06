@@ -1,6 +1,10 @@
 'use strict';
 
 const net = require('net');
+const { EventEmitter } = require('events');
+
+const { encode, decode, decodePrefixNode } = require('./bencode');
+const { parseCompactPeers } = require('./tracker');
 
 function bitfieldHasPiece(bitfield, index) {
   const byteIndex = Math.floor(index / 8);
@@ -17,12 +21,17 @@ function setBit(bitfield, index) {
   bitfield[byteIndex] |= (0x80 >> bitIndex);
 }
 
-function buildHandshake(infoHash, peerId) {
+function buildHandshake(infoHash, peerId, options = {}) {
   const protocol = Buffer.from('BitTorrent protocol', 'utf8');
   const handshake = Buffer.alloc(49 + protocol.length);
   handshake.writeUInt8(protocol.length, 0);
   protocol.copy(handshake, 1);
-  // reserved bytes are zero by default
+
+  if (options.enableExtensions !== false) {
+    const reservedOffset = 1 + protocol.length;
+    handshake[reservedOffset + 5] |= 0x10;
+  }
+
   infoHash.copy(handshake, 1 + protocol.length + 8);
   peerId.copy(handshake, 1 + protocol.length + 8 + 20);
   return handshake;
@@ -37,19 +46,51 @@ function buildMessage(id, payload = Buffer.alloc(0)) {
   return msg;
 }
 
-class PeerClient {
+function buildExtendedMessage(extendedId, payload = Buffer.alloc(0)) {
+  const body = Buffer.alloc(1 + payload.length);
+  body.writeUInt8(extendedId, 0);
+  payload.copy(body, 1);
+  return buildMessage(20, body);
+}
+
+function normalizeExtensionMap(raw) {
+  const output = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return output;
+  for (const key of Object.keys(raw)) {
+    const value = raw[key];
+    if (typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 255) {
+      output[key] = value;
+    }
+  }
+  return output;
+}
+
+class PeerClient extends EventEmitter {
   constructor(peer, options) {
+    super();
+
     this.peer = peer;
     this.options = {
-      pieceCount: options.pieceCount,
+      pieceCount: Number.isInteger(options.pieceCount) && options.pieceCount > 0 ? options.pieceCount : 1,
       infoHash: options.infoHash,
       peerId: options.peerId,
       timeoutMs: options.timeoutMs || 10000,
+      enableExtensions: options.enableExtensions !== false,
+      clientExtensions: options.clientExtensions || {
+        ut_metadata: 2,
+        ut_pex: 1,
+      },
     };
 
     this.socket = null;
     this.buffer = Buffer.alloc(0);
     this.handshakeReceived = false;
+
+    this.peerSupportsExtensions = false;
+    this.extensionHandshakeReceived = false;
+    this.sentExtensionHandshake = false;
+    this.remoteExtensions = {};
+    this.remoteMetadataSize = null;
 
     this.choked = true;
     this.bitfield = Buffer.alloc(Math.ceil(this.options.pieceCount / 8));
@@ -57,6 +98,8 @@ class PeerClient {
 
     this.pendingBlocks = new Map();
     this.pendingUnchoke = [];
+    this.pendingMetadata = new Map();
+    this.pendingExtensionWaiters = [];
 
     this.connectPromise = null;
     this.connectResolve = null;
@@ -78,10 +121,13 @@ class PeerClient {
       });
 
       this.socket = socket;
+      socket.setNoDelay(true);
       socket.setTimeout(this.options.timeoutMs);
 
       socket.on('connect', () => {
-        socket.write(buildHandshake(this.options.infoHash, this.options.peerId));
+        socket.write(buildHandshake(this.options.infoHash, this.options.peerId, {
+          enableExtensions: this.options.enableExtensions,
+        }));
       });
 
       socket.on('data', (chunk) => {
@@ -132,6 +178,21 @@ class PeerClient {
     this.socket.write(buffer);
   }
 
+  sendExtensionHandshake() {
+    if (!this.options.enableExtensions) return;
+    if (!this.peerSupportsExtensions) return;
+    if (this.sentExtensionHandshake) return;
+
+    const payload = encode({
+      m: this.options.clientExtensions,
+      reqq: 64,
+      v: 'node-zero-deps-bt',
+    });
+
+    this.write(buildExtendedMessage(0, payload));
+    this.sentExtensionHandshake = true;
+  }
+
   waitForUnchoke(timeoutMs) {
     if (!this.choked) {
       return Promise.resolve();
@@ -152,6 +213,44 @@ class PeerClient {
           reject(err);
         },
       });
+    });
+  }
+
+  waitForExtensionHandshake(timeoutMs = this.options.timeoutMs) {
+    if (this.extensionHandshakeReceived) {
+      return Promise.resolve({
+        extensions: this.remoteExtensions,
+        metadataSize: this.remoteMetadataSize,
+      });
+    }
+
+    if (!this.handshakeReceived) {
+      return Promise.reject(new Error(`Peer handshake not completed ${this.peer.ip}:${this.peer.port}`));
+    }
+    if (!this.options.enableExtensions) {
+      return Promise.reject(new Error('Local extension protocol disabled'));
+    }
+    if (!this.peerSupportsExtensions) {
+      return Promise.reject(new Error(`Peer does not support extensions ${this.peer.ip}:${this.peer.port}`));
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Extension handshake timeout ${this.peer.ip}:${this.peer.port}`));
+      }, timeoutMs);
+
+      this.pendingExtensionWaiters.push({
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.sendExtensionHandshake();
     });
   }
 
@@ -188,6 +287,42 @@ class PeerClient {
     });
   }
 
+  requestMetadataPiece(pieceIndex, timeoutMs = this.options.timeoutMs) {
+    const extId = this.remoteExtensions.ut_metadata;
+    if (!extId) {
+      return Promise.reject(new Error(`Peer missing ut_metadata extension ${this.peer.ip}:${this.peer.port}`));
+    }
+
+    if (this.pendingMetadata.has(pieceIndex)) {
+      return Promise.reject(new Error(`Duplicate metadata request for piece ${pieceIndex}`));
+    }
+
+    const payload = encode({
+      msg_type: 0,
+      piece: pieceIndex,
+    });
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingMetadata.delete(pieceIndex);
+        reject(new Error(`Metadata piece timeout ${pieceIndex} from ${this.peer.ip}:${this.peer.port}`));
+      }, timeoutMs);
+
+      this.pendingMetadata.set(pieceIndex, {
+        resolve: (item) => {
+          clearTimeout(timer);
+          resolve(item);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.write(buildExtendedMessage(extId, payload));
+    });
+  }
+
   async downloadPiece(index, pieceSize, options = {}) {
     const blockSize = options.blockSize || 16 * 1024;
     const timeoutMs = options.timeoutMs || this.options.timeoutMs;
@@ -197,11 +332,17 @@ class PeerClient {
 
     const output = Buffer.alloc(pieceSize);
     for (let begin = 0; begin < pieceSize; begin += blockSize) {
+      if (typeof options.shouldStop === 'function' && options.shouldStop()) {
+        throw new Error('Download stopped by user');
+      }
+
       if (this.choked) {
+        // eslint-disable-next-line no-await-in-loop
         await this.waitForUnchoke(timeoutMs);
       }
 
       const requestLength = Math.min(blockSize, pieceSize - begin);
+      // eslint-disable-next-line no-await-in-loop
       const block = await this.requestBlock(index, begin, requestLength, timeoutMs);
       block.copy(output, begin);
 
@@ -259,6 +400,9 @@ class PeerClient {
       return false;
     }
 
+    const reserved = packet.subarray(1 + pstrlen, 1 + pstrlen + 8);
+    this.peerSupportsExtensions = (reserved[5] & 0x10) !== 0;
+
     const infoHash = packet.subarray(1 + pstrlen + 8, 1 + pstrlen + 8 + 20);
     if (!infoHash.equals(this.options.infoHash)) {
       this.fail(new Error(`Info hash mismatch from peer ${this.peer.ip}:${this.peer.port}`));
@@ -266,11 +410,16 @@ class PeerClient {
     }
 
     this.handshakeReceived = true;
+    if (this.peerSupportsExtensions) {
+      this.sendExtensionHandshake();
+    }
+
     if (this.connectResolve) {
       this.connectResolve();
       this.connectResolve = null;
       this.connectReject = null;
     }
+
     return true;
   }
 
@@ -323,6 +472,131 @@ class PeerClient {
       pending.resolve(block);
       return;
     }
+
+    if (id === 20) {
+      this.handleExtendedMessage(payload);
+    }
+  }
+
+  handleExtendedMessage(payload) {
+    if (!payload || payload.length < 1) return;
+
+    const extId = payload.readUInt8(0);
+    const extPayload = payload.subarray(1);
+
+    if (extId === 0) {
+      this.handleExtensionHandshake(extPayload);
+      return;
+    }
+
+    if (this.remoteExtensions.ut_metadata && extId === this.remoteExtensions.ut_metadata) {
+      this.handleMetadataMessage(extPayload);
+      return;
+    }
+
+    if (this.remoteExtensions.ut_pex && extId === this.remoteExtensions.ut_pex) {
+      this.handlePexMessage(extPayload);
+      return;
+    }
+
+    this.emit('extended-message', {
+      extId,
+      payload: extPayload,
+    });
+  }
+
+  handleExtensionHandshake(payload) {
+    let data;
+    try {
+      data = decode(payload);
+    } catch (_) {
+      return;
+    }
+
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return;
+    }
+
+    this.remoteExtensions = normalizeExtensionMap(data.m);
+    if (typeof data.metadata_size === 'number' && Number.isInteger(data.metadata_size) && data.metadata_size > 0) {
+      this.remoteMetadataSize = data.metadata_size;
+    }
+
+    this.extensionHandshakeReceived = true;
+
+    const extensionInfo = {
+      extensions: this.remoteExtensions,
+      metadataSize: this.remoteMetadataSize,
+    };
+
+    const waiters = this.pendingExtensionWaiters.splice(0, this.pendingExtensionWaiters.length);
+    for (const waiter of waiters) {
+      waiter.resolve(extensionInfo);
+    }
+
+    this.emit('extension-handshake', extensionInfo);
+  }
+
+  handleMetadataMessage(payload) {
+    let headerNode;
+    let offset;
+
+    try {
+      const decoded = decodePrefixNode(payload);
+      headerNode = decoded.node;
+      offset = decoded.offset;
+    } catch (_) {
+      return;
+    }
+
+    if (!headerNode || headerNode.type !== 'dict') return;
+    const header = headerNode.value;
+
+    const msgType = header.msg_type;
+    const piece = header.piece;
+    const totalSize = typeof header.total_size === 'number' ? header.total_size : this.remoteMetadataSize;
+
+    if (typeof totalSize === 'number' && Number.isInteger(totalSize) && totalSize > 0) {
+      this.remoteMetadataSize = totalSize;
+    }
+
+    if (typeof piece !== 'number' || !Number.isInteger(piece) || piece < 0) {
+      return;
+    }
+
+    const pending = this.pendingMetadata.get(piece);
+    if (!pending) return;
+
+    if (msgType === 1) {
+      this.pendingMetadata.delete(piece);
+      pending.resolve({
+        piece,
+        totalSize: this.remoteMetadataSize,
+        data: payload.subarray(offset),
+      });
+      return;
+    }
+
+    if (msgType === 2) {
+      this.pendingMetadata.delete(piece);
+      pending.reject(new Error(`Peer rejected metadata piece ${piece}`));
+    }
+  }
+
+  handlePexMessage(payload) {
+    let data;
+    try {
+      data = decode(payload);
+    } catch (_) {
+      return;
+    }
+
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+
+    const peers = parseCompactPeers(data.added);
+    if (peers.length > 0) {
+      this.emit('pex', peers);
+    }
   }
 
   rejectAllPending(err) {
@@ -340,6 +614,17 @@ class PeerClient {
 
     const waiters = this.pendingUnchoke.splice(0, this.pendingUnchoke.length);
     for (const waiter of waiters) {
+      waiter.reject(err);
+    }
+
+    const metadata = Array.from(this.pendingMetadata.values());
+    this.pendingMetadata.clear();
+    for (const pending of metadata) {
+      pending.reject(err);
+    }
+
+    const extensionWaiters = this.pendingExtensionWaiters.splice(0, this.pendingExtensionWaiters.length);
+    for (const waiter of extensionWaiters) {
       waiter.reject(err);
     }
   }
