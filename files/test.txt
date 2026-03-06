@@ -1,0 +1,2 @@
+Hello, OpenClaw!
+This is a test file.

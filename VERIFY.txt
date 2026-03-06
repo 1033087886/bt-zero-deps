@@ -1,0 +1,30 @@
+Verification log (2026-03-06 03:57:41 UTC)
+
+1) Syntax check
+   Command:
+   node --check server.js && \
+   node --check bt.js && \
+   node --check bt/bencode.js && \
+   node --check bt/torrent.js && \
+   node --check bt/tracker.js && \
+   node --check bt/peer.js && \
+   node --check bt/storage.js && \
+   node --check bt/progress.js && \
+   node --check bt/selftest.js
+
+   Result: PASS (exit code 0)
+
+2) Local module self-test (synthetic/no real copyrighted payload)
+   Command:
+   node bt.js --self-test
+
+   Output:
+   [self-test] offline module checks passed
+   [self-test] network integration skipped: sandbox does not allow local listen/bind
+   [self-test] all checks passed
+
+   Result: PASS (exit code 0)
+
+Notes:
+- The sandbox blocks local socket bind/listen (`EPERM`), so tracker/peer socket integration test is auto-skipped here.
+- In a normal local environment, the same self-test will additionally run in-process HTTP/UDP tracker + peer integration checks using synthetic payload data only.
