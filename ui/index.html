@@ -70,6 +70,7 @@
             <button id="startBtn" class="ghost">Start</button>
             <button id="stopBtn" class="ghost">Stop</button>
             <button id="resumeBtn" class="ghost">Resume</button>
+            <button id="deleteBtn" class="ghost danger">Delete</button>
           </div>
         </div>
 
@@ -98,6 +99,18 @@
       </section>
     </section>
   </main>
+
+  <div id="deleteModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+    <div class="modal-card">
+      <h3 id="deleteModalTitle">Delete Task</h3>
+      <p id="deleteModalText" class="muted">Choose how to remove this task.</p>
+      <div class="modal-actions">
+        <button id="deleteCancelBtn" class="ghost">Cancel</button>
+        <button id="deleteTaskOnlyBtn" class="ghost">Delete Task Only</button>
+        <button id="deleteTaskAndFilesBtn" class="danger">Delete Task + Local Files</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

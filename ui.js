@@ -272,6 +272,39 @@ async function handleApi(req, res, taskManager, pathname) {
     return;
   }
 
+  if (taskRef && req.method === 'DELETE' && !taskRef.action) {
+    let body = {};
+    try {
+      body = await parseJsonBody(req);
+    } catch (err) {
+      json(res, 400, { error: err.message });
+      return;
+    }
+
+    try {
+      const result = await taskManager.deleteTask(taskRef.id, {
+        deleteFiles: body && body.deleteFiles === true,
+      });
+
+      json(res, 200, {
+        ok: true,
+        deleted: result,
+      });
+      return;
+    } catch (err) {
+      if (err && typeof err.statusCode === 'number') {
+        json(res, err.statusCode, {
+          error: err.message,
+          code: err.code || '',
+        });
+        return;
+      }
+
+      json(res, 500, { error: err.message });
+      return;
+    }
+  }
+
   if (taskRef && req.method === 'POST' && taskRef.action) {
     const task = taskManager.getTask(taskRef.id);
     if (!task) {

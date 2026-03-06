@@ -6,6 +6,7 @@
     selectedId: null,
     selectedTask: null,
     refreshInFlight: false,
+    deleteInFlight: false,
   };
 
   const els = {
@@ -33,6 +34,13 @@
     startBtn: document.getElementById('startBtn'),
     stopBtn: document.getElementById('stopBtn'),
     resumeBtn: document.getElementById('resumeBtn'),
+    deleteBtn: document.getElementById('deleteBtn'),
+
+    deleteModal: document.getElementById('deleteModal'),
+    deleteModalText: document.getElementById('deleteModalText'),
+    deleteCancelBtn: document.getElementById('deleteCancelBtn'),
+    deleteTaskOnlyBtn: document.getElementById('deleteTaskOnlyBtn'),
+    deleteTaskAndFilesBtn: document.getElementById('deleteTaskAndFilesBtn'),
   };
 
   function formatBytes(bytes) {
@@ -184,6 +192,8 @@
       els.startBtn.disabled = true;
       els.stopBtn.disabled = true;
       els.resumeBtn.disabled = true;
+      els.deleteBtn.disabled = true;
+      closeDeleteModal();
       return;
     }
 
@@ -233,6 +243,10 @@
     els.startBtn.disabled = !task.canStart;
     els.stopBtn.disabled = !task.canStop;
     els.resumeBtn.disabled = !task.canResume;
+    els.deleteBtn.disabled = !task.canDelete;
+    if (!task.canDelete && !els.deleteModal.classList.contains('hidden')) {
+      closeDeleteModal();
+    }
   }
 
   function escapeHtml(input) {
@@ -252,6 +266,29 @@
   function showGlobalError(err) {
     const message = err && err.message ? err.message : String(err || 'Unknown error');
     els.detailError.textContent = message;
+  }
+
+  function setDeleteButtonsDisabled(disabled) {
+    const value = Boolean(disabled);
+    els.deleteCancelBtn.disabled = value;
+    els.deleteTaskOnlyBtn.disabled = value;
+    els.deleteTaskAndFilesBtn.disabled = value;
+  }
+
+  function closeDeleteModal() {
+    els.deleteModal.classList.add('hidden');
+    state.deleteInFlight = false;
+    setDeleteButtonsDisabled(false);
+  }
+
+  function openDeleteModal() {
+    const task = state.selectedTask;
+    if (!task || !task.canDelete) return;
+
+    const title = task.torrentName || task.infoHashHex || task.id;
+    els.deleteModalText.textContent = `Delete "${title}" (state: ${formatState(task.state)}). Choose whether local files should be removed.`;
+    els.deleteModal.classList.remove('hidden');
+    setDeleteButtonsDisabled(false);
   }
 
   async function refreshAll(includeLoading) {
@@ -379,6 +416,35 @@
     }
   }
 
+  async function handleDeleteTask(deleteFiles) {
+    if (!state.selectedId || state.deleteInFlight) return;
+    state.deleteInFlight = true;
+    setDeleteButtonsDisabled(true);
+
+    const deletingTaskId = state.selectedId;
+    try {
+      await apiFetch(`/api/tasks/${encodeURIComponent(deletingTaskId)}`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          deleteFiles: Boolean(deleteFiles),
+        }),
+      });
+
+      closeDeleteModal();
+      if (state.selectedId === deletingTaskId) {
+        state.selectedId = null;
+      }
+      await refreshAll(true);
+    } catch (err) {
+      state.deleteInFlight = false;
+      setDeleteButtonsDisabled(false);
+      showGlobalError(err);
+    }
+  }
+
   function wireEvents() {
     document.querySelectorAll('input[name="inputMode"]').forEach((el) => {
       el.addEventListener('change', syncMode);
@@ -397,6 +463,29 @@
     });
     els.resumeBtn.addEventListener('click', () => {
       handleTaskAction('resume');
+    });
+    els.deleteBtn.addEventListener('click', () => {
+      openDeleteModal();
+    });
+
+    els.deleteCancelBtn.addEventListener('click', () => {
+      closeDeleteModal();
+    });
+    els.deleteTaskOnlyBtn.addEventListener('click', () => {
+      handleDeleteTask(false);
+    });
+    els.deleteTaskAndFilesBtn.addEventListener('click', () => {
+      handleDeleteTask(true);
+    });
+    els.deleteModal.addEventListener('click', (event) => {
+      if (event.target === els.deleteModal && !state.deleteInFlight) {
+        closeDeleteModal();
+      }
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !els.deleteModal.classList.contains('hidden') && !state.deleteInFlight) {
+        closeDeleteModal();
+      }
     });
   }
 

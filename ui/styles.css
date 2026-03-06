@@ -217,6 +217,24 @@ button.ghost:hover {
   box-shadow: 0 7px 20px rgba(37, 58, 92, 0.1);
 }
 
+button.danger {
+  background: var(--danger);
+}
+
+button.danger:hover {
+  box-shadow: 0 8px 20px rgba(196, 59, 71, 0.32);
+}
+
+button.ghost.danger {
+  background: rgba(196, 59, 71, 0.12);
+  border-color: rgba(196, 59, 71, 0.28);
+  color: #9f2335;
+}
+
+button.ghost.danger:hover {
+  box-shadow: 0 7px 18px rgba(196, 59, 71, 0.18);
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(320px, 0.9fr) minmax(400px, 1.1fr);
@@ -373,6 +391,34 @@ button.ghost:hover {
 .error {
   color: var(--danger);
   font-size: 12px;
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(14, 22, 38, 0.34);
+}
+
+.modal-card {
+  width: min(560px, 100%);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  border-radius: 16px;
+  background: var(--panel-strong);
+  box-shadow: 0 20px 48px rgba(14, 22, 38, 0.25);
+  padding: 16px;
+}
+
+.modal-actions {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .hidden {

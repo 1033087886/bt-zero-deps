@@ -1,9 +1,12 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const { downloadTorrent } = require('./engine');
+const { defaultProgressPath } = require('./progress');
+const { sanitizePathPart } = require('./storage');
 const { parseTorrentBuffer } = require('./torrent');
 
 function createTaskId() {
@@ -30,6 +33,21 @@ function summarizeMeta(meta) {
     files: meta.files,
     isPrivate: Boolean(meta.isPrivate),
   };
+}
+
+const DELETABLE_TASK_STATES = new Set(['idle', 'completed', 'error', 'stopped', 'incomplete']);
+
+function isInsideDir(baseDir, candidatePath) {
+  const base = path.resolve(baseDir);
+  const candidate = path.resolve(candidatePath);
+  return candidate === base || candidate.startsWith(`${base}${path.sep}`);
+}
+
+function createTaskError(code, statusCode, message) {
+  const err = new Error(message);
+  err.code = code;
+  err.statusCode = statusCode;
+  return err;
 }
 
 class DownloadTask {
@@ -213,6 +231,7 @@ class DownloadTask {
       canStart: !this.runPromise && (this.state === 'idle' || this.state === 'incomplete' || this.state === 'stopped' || this.state === 'error'),
       canStop: Boolean(this.runPromise),
       canResume: !this.runPromise && (this.state === 'stopped' || this.state === 'incomplete' || this.state === 'error'),
+      canDelete: !this.runPromise && DELETABLE_TASK_STATES.has(this.state),
     };
   }
 }
@@ -304,6 +323,129 @@ class TaskManager {
     const task = this.getTask(id);
     if (!task) return false;
     return task.resume(this.engineDefaults);
+  }
+
+  collectTaskOutputTargets(task) {
+    const outDir = path.resolve(task.outDir || this.baseOutDir);
+    const targets = new Set();
+    const metaFiles = task.meta && Array.isArray(task.meta.files) ? task.meta.files : [];
+
+    for (const entry of metaFiles) {
+      if (!entry || !Array.isArray(entry.pathParts) || entry.pathParts.length === 0) continue;
+      const safeParts = entry.pathParts.map((part) => sanitizePathPart(part));
+      const filePath = path.resolve(outDir, ...safeParts);
+      if (!isInsideDir(outDir, filePath)) continue;
+      if (filePath === outDir) continue;
+      targets.add(filePath);
+    }
+
+    return Array.from(targets.values());
+  }
+
+  collectTaskProgressTargets(task) {
+    const outDir = path.resolve(task.outDir || this.baseOutDir);
+    const candidates = new Set();
+
+    if (task.result && typeof task.result.progressPath === 'string' && task.result.progressPath) {
+      candidates.add(task.result.progressPath);
+    }
+    if (task.status && typeof task.status.progressPath === 'string' && task.status.progressPath) {
+      candidates.add(task.status.progressPath);
+    }
+    if (task.meta && task.meta.infoHashHex) {
+      candidates.add(defaultProgressPath(outDir, task.meta.name || task.torrentName || 'torrent', task.meta.infoHashHex));
+    }
+
+    const targets = [];
+    for (const candidate of candidates.values()) {
+      const progressPath = path.resolve(candidate);
+      if (!isInsideDir(outDir, progressPath)) continue;
+      if (progressPath === this.baseOutDir) continue;
+      if (progressPath === outDir) continue;
+      targets.push(progressPath);
+    }
+
+    return targets;
+  }
+
+  async deleteTaskFiles(task) {
+    const outDir = path.resolve(task.outDir || this.baseOutDir);
+    const outputTargets = this.collectTaskOutputTargets(task);
+    const progressTargets = this.collectTaskProgressTargets(task);
+    const deletedPaths = [];
+    const candidateDirs = new Set();
+
+    for (const filePath of outputTargets) {
+      await fs.promises.rm(filePath, {
+        recursive: true,
+        force: true,
+      });
+      deletedPaths.push(filePath);
+
+      let dirPath = path.dirname(filePath);
+      while (isInsideDir(outDir, dirPath) && dirPath !== outDir) {
+        candidateDirs.add(dirPath);
+        const parent = path.dirname(dirPath);
+        if (parent === dirPath) break;
+        dirPath = parent;
+      }
+    }
+
+    for (const progressPath of progressTargets) {
+      try {
+        const stat = await fs.promises.lstat(progressPath);
+        if (stat.isDirectory()) continue;
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        throw err;
+      }
+
+      await fs.promises.rm(progressPath, { force: true });
+      deletedPaths.push(progressPath);
+    }
+
+    const dirsDesc = Array.from(candidateDirs.values()).sort((a, b) => b.length - a.length);
+    for (const dirPath of dirsDesc) {
+      if (dirPath === outDir || dirPath === this.baseOutDir) continue;
+      try {
+        await fs.promises.rmdir(dirPath);
+      } catch (err) {
+        if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTEMPTY')) {
+          throw err;
+        }
+      }
+    }
+
+    return deletedPaths;
+  }
+
+  async deleteTask(id, options = {}) {
+    const task = this.getTask(id);
+    if (!task) {
+      throw createTaskError('TASK_NOT_FOUND', 404, 'Task not found');
+    }
+
+    if (task.runPromise || task.state === 'running' || task.state === 'stopping') {
+      throw createTaskError('TASK_RUNNING', 409, 'Task is still running. Stop it before deleting.');
+    }
+
+    if (!DELETABLE_TASK_STATES.has(task.state)) {
+      throw createTaskError('TASK_STATE_NOT_DELETABLE', 409, `Task in state "${task.state}" cannot be deleted right now`);
+    }
+
+    const deleteFiles = options.deleteFiles === true;
+    let deletedPaths = [];
+    if (deleteFiles) {
+      deletedPaths = await this.deleteTaskFiles(task);
+    }
+
+    this.tasks.delete(id);
+    return {
+      id: task.id,
+      state: task.state,
+      deleteFiles,
+      deletedPaths,
+    };
   }
 }
 
