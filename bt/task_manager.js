@@ -214,7 +214,7 @@ class DownloadTask {
 
 class TaskManager {
   constructor(options = {}) {
-    this.baseOutDir = path.resolve(options.baseOutDir || path.resolve(process.cwd(), 'downloads'));
+    this.baseOutDir = path.resolve(options.baseOutDir || '/mnt/bt_share_192_168_1_140_1/BT');
     this.engineDefaults = {
       timeoutMs: Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 10000,
       blockSize: Number.isInteger(options.blockSize) && options.blockSize > 0 ? options.blockSize : 16 * 1024,

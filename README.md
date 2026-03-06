@@ -49,17 +49,17 @@ node server.js --dir . --port 0 --host 127.0.0.1
 
 ```bash
 # .torrent
-node bt.js --torrent ./example.torrent --out ./downloads
+node bt.js --torrent ./example.torrent
 
 # magnet
-node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..." --out ./downloads
+node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..."
 ```
 
 ### 常用参数
 
 - `--torrent <path>`
 - `--magnet <uri>`
-- `--out <dir>`
+- `--out <dir>`（默认 `/mnt/bt_share_192_168_1_140_1/BT`）
 - `--port <num>`
 - `--peer <ip:port>`（支持 `[ipv6]:port`）
 - `--transport <mode>`：`utp-preferred|auto|tcp|utp`
@@ -82,10 +82,12 @@ node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..." --out ./downloads
 ## 入口 3：`ui.js`
 
 ```bash
-node ui.js --host 127.0.0.1 --port 3030 --downloads ./downloads
+node ui.js --host 127.0.0.1 --port 3030
 ```
 
 打开：`http://127.0.0.1:3030/`
+
+默认下载目录：`/mnt/bt_share_192_168_1_140_1/BT`
 
 UI 详情页新增可见：
 
@@ -121,4 +123,5 @@ node bt.js --self-test
 ## 兼容性
 
 - 全部使用 Node.js 内建模块，无 npm 依赖。
+- 当前默认下载目录已切到已挂载 SMB 路径：`/mnt/bt_share_192_168_1_140_1/BT`。
 - 路径处理使用 `path.resolve/path.join`，对 Windows 基础使用保持友好。

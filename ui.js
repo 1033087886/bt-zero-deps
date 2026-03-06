@@ -9,14 +9,14 @@ const url = require('url');
 const { TaskManager } = require('./bt/task_manager');
 
 function printUsage() {
-  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>       Listen host (default: 127.0.0.1)\n  --port <num>        Listen port (default: 3030)\n  --downloads <dir>   Default output directory for tasks (default: ./downloads)\n  --ui-dir <dir>      Static UI directory (default: ./ui)\n`);
+  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>       Listen host (default: 127.0.0.1)\n  --port <num>        Listen port (default: 3030)\n  --downloads <dir>   Default output directory for tasks (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --ui-dir <dir>      Static UI directory (default: ./ui)\n`);
 }
 
 function parseArgs(argv) {
   const args = {
     host: '127.0.0.1',
     port: 3030,
-    downloadsDir: path.resolve(process.cwd(), 'downloads'),
+    downloadsDir: '/mnt/bt_share_192_168_1_140_1/BT',
     uiDir: path.resolve(process.cwd(), 'ui'),
   };
 

@@ -520,7 +520,7 @@ async function downloadFromPeer(peerInfo, context) {
 
 function defaultOptions(input = {}) {
   return {
-    outDir: path.resolve(input.outDir || path.resolve(process.cwd(), 'downloads')),
+    outDir: path.resolve(input.outDir || '/mnt/bt_share_192_168_1_140_1/BT'),
     port: Number.isInteger(input.port) && input.port > 0 ? input.port : 6881,
     timeoutMs: Number.isInteger(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : 10000,
     blockSize: Number.isInteger(input.blockSize) && input.blockSize > 0 ? input.blockSize : 16 * 1024,
