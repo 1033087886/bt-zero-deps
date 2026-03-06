@@ -145,7 +145,12 @@ class DownloadTask {
         this.error = err.message;
         this.addLog(`Fatal: ${err.message}`);
         this.touch();
-        throw err;
+        return {
+          code: 1,
+          done: false,
+          stopped: false,
+          error: err.message,
+        };
       })
       .finally(() => {
         this.runPromise = null;
