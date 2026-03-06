@@ -52,6 +52,7 @@ class ProgressStore {
     this.filePath = filePath;
     this.infoHashHex = infoHashHex;
     this.pieceCount = pieceCount;
+    this._saveChain = Promise.resolve();
   }
 
   async load() {
@@ -98,12 +99,29 @@ class ProgressStore {
       ...extra,
     };
 
-    const dir = path.dirname(this.filePath);
-    await fs.promises.mkdir(dir, { recursive: true });
+    const json = JSON.stringify(payload, null, 2);
+    this._saveChain = this._saveChain.then(async () => {
+      const dir = path.dirname(this.filePath);
+      await fs.promises.mkdir(dir, { recursive: true });
 
-    const tmpPath = `${this.filePath}.tmp`;
-    await fs.promises.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-    await fs.promises.rename(tmpPath, this.filePath);
+      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+      await fs.promises.writeFile(tmpPath, json, 'utf8');
+
+      try {
+        await fs.promises.rename(tmpPath, this.filePath);
+      } catch (err) {
+        // SMB/CIFS can be flaky with rename semantics for rapidly rewritten temp files.
+        // Fall back to copy+unlink so progress persistence doesn't kill active peers.
+        if (err && (err.code === 'ENOENT' || err.code === 'EXDEV' || err.code === 'EACCES' || err.code === 'EPERM')) {
+          await fs.promises.copyFile(tmpPath, this.filePath);
+          await fs.promises.unlink(tmpPath).catch(() => {});
+        } else {
+          throw err;
+        }
+      }
+    });
+
+    return this._saveChain;
   }
 }
 
