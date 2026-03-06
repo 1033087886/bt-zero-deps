@@ -70,6 +70,9 @@ class DownloadTask {
     this.torrentBuffer = options.torrentBuffer || null;
     this.torrentName = options.torrentName || '';
     this.magnetURI = options.magnetURI || '';
+    this.engineOptions = options.engineOptions && typeof options.engineOptions === 'object'
+      ? { ...options.engineOptions }
+      : {};
 
     this.state = 'idle';
     this.error = '';
@@ -142,6 +145,7 @@ class DownloadTask {
 
     const run = downloadTorrent({
       ...engineDefaults,
+      ...this.engineOptions,
       torrentBuffer: this.torrentBuffer,
       magnetURI: this.magnetURI,
       outDir: this.outDir,
@@ -211,6 +215,7 @@ class DownloadTask {
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
       outDir: this.outDir,
+      preferIpv6: this.engineOptions.preferIpv6 === true,
       torrentName: this.meta ? this.meta.name : this.torrentName,
       infoHashHex: this.meta ? this.meta.infoHashHex : (this.status ? this.status.infoHashHex : ''),
       error: this.error || (this.status ? this.status.error : ''),
@@ -270,23 +275,27 @@ class TaskManager {
       utpRetransmitTimeoutMs: Number.isInteger(options.utpRetransmitTimeoutMs) && options.utpRetransmitTimeoutMs > 0
         ? options.utpRetransmitTimeoutMs
         : 900,
+      preferIpv6: options.preferIpv6 === true,
     };
 
     this.tasks = new Map();
   }
 
-  createFromMagnet(magnetURI, outDir) {
+  createFromMagnet(magnetURI, outDir, taskOptions = {}) {
     const task = new DownloadTask({
       kind: 'magnet',
       magnetURI,
       outDir: sanitizeOutDir(this.baseOutDir, outDir),
+      engineOptions: {
+        preferIpv6: taskOptions.preferIpv6 === true,
+      },
     });
 
     this.tasks.set(task.id, task);
     return task;
   }
 
-  createFromTorrentBuffer(torrentBuffer, torrentName, outDir) {
+  createFromTorrentBuffer(torrentBuffer, torrentName, outDir, taskOptions = {}) {
     let previewMeta = null;
     try {
       previewMeta = summarizeMeta(parseTorrentBuffer(torrentBuffer));
@@ -300,6 +309,9 @@ class TaskManager {
       torrentName: torrentName || '',
       outDir: sanitizeOutDir(this.baseOutDir, outDir),
       meta: previewMeta,
+      engineOptions: {
+        preferIpv6: taskOptions.preferIpv6 === true,
+      },
     });
 
     this.tasks.set(task.id, task);

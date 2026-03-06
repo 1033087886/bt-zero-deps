@@ -149,6 +149,7 @@ class PeerClient extends EventEmitter {
 
     this.pendingBlocks = new Map();
     this.pendingUnchoke = [];
+    this.pendingBitfield = [];
     this.pendingMetadata = new Map();
     this.pendingExtensionWaiters = [];
 
@@ -250,6 +251,10 @@ class PeerClient extends EventEmitter {
   emitBitfieldSeen(source) {
     if (this.stageState.bitfieldSeenEmitted) return;
     this.stageState.bitfieldSeenEmitted = true;
+    const waiters = this.pendingBitfield.splice(0, this.pendingBitfield.length);
+    for (const waiter of waiters) {
+      waiter.resolve();
+    }
     this.emit('bitfield', {
       peer: this.peer,
       source,
@@ -314,6 +319,35 @@ class PeerClient extends EventEmitter {
         resolve: () => {
           clearTimeout(timer);
           resolve();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+    });
+  }
+
+  waitForBitfield(timeoutMs = this.options.timeoutMs) {
+    if (this.bitfieldSeen) {
+      return Promise.resolve({
+        haveCount: countSetPieces(this.bitfield, this.options.pieceCount),
+        pieceCount: this.options.pieceCount,
+      });
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Bitfield timeout from ${this.peer.ip}:${this.peer.port}`));
+      }, timeoutMs);
+
+      this.pendingBitfield.push({
+        resolve: () => {
+          clearTimeout(timer);
+          resolve({
+            haveCount: countSetPieces(this.bitfield, this.options.pieceCount),
+            pieceCount: this.options.pieceCount,
+          });
         },
         reject: (err) => {
           clearTimeout(timer);
@@ -433,32 +467,124 @@ class PeerClient extends EventEmitter {
   async downloadPiece(index, pieceSize, options = {}) {
     const blockSize = options.blockSize || 16 * 1024;
     const timeoutMs = options.timeoutMs || this.options.timeoutMs;
+    const pipelineDepth = Number.isInteger(options.pipelineDepth) && options.pipelineDepth > 0
+      ? options.pipelineDepth
+      : 8;
+    const blockTimeoutMs = Number.isInteger(options.blockTimeoutMs) && options.blockTimeoutMs > 0
+      ? options.blockTimeoutMs
+      : timeoutMs;
+    const unchokeTimeoutMs = Number.isInteger(options.unchokeTimeoutMs) && options.unchokeTimeoutMs > 0
+      ? options.unchokeTimeoutMs
+      : timeoutMs;
+    const pieceBuffer = Buffer.isBuffer(options.pieceBuffer) && options.pieceBuffer.length === pieceSize
+      ? options.pieceBuffer
+      : Buffer.alloc(pieceSize);
+    const receivedOffsets = options.receivedBlockOffsets instanceof Set
+      ? options.receivedBlockOffsets
+      : new Set();
+    let totalBlocks = 0;
+    const missingBlocks = [];
+
+    for (let begin = 0; begin < pieceSize; begin += blockSize) {
+      const requestLength = Math.min(blockSize, pieceSize - begin);
+      totalBlocks += 1;
+      if (receivedOffsets.has(begin)) continue;
+      missingBlocks.push({
+        begin,
+        length: requestLength,
+      });
+    }
+
+    if (missingBlocks.length === 0) {
+      return pieceBuffer;
+    }
 
     this.sendInterested();
-    await this.waitForUnchoke(timeoutMs);
+    await this.waitForUnchoke(unchokeTimeoutMs);
 
-    const output = Buffer.alloc(pieceSize);
-    for (let begin = 0; begin < pieceSize; begin += blockSize) {
+    let queued = 0;
+    const inflight = new Map();
+
+    const emitRequestState = () => {
+      if (typeof options.onRequestStateChange !== 'function') return;
+      options.onRequestStateChange({
+        index,
+        inFlight: inflight.size,
+        requested: queued,
+        totalMissing: missingBlocks.length,
+        receivedBlocks: receivedOffsets.size,
+        totalBlocks,
+      });
+    };
+
+    const queueRequests = () => {
+      while (queued < missingBlocks.length && inflight.size < pipelineDepth) {
+        const target = missingBlocks[queued];
+        queued += 1;
+
+        const request = this.requestBlock(index, target.begin, target.length, blockTimeoutMs)
+          .then((block) => ({
+            ok: true,
+            begin: target.begin,
+            block,
+          }))
+          .catch((err) => ({
+            ok: false,
+            begin: target.begin,
+            err,
+          }));
+
+        inflight.set(target.begin, request);
+        emitRequestState();
+      }
+    };
+
+    while (receivedOffsets.size < totalBlocks) {
       if (typeof options.shouldStop === 'function' && options.shouldStop()) {
         throw new Error('Download stopped by user');
       }
 
       if (this.choked) {
         // eslint-disable-next-line no-await-in-loop
-        await this.waitForUnchoke(timeoutMs);
+        await this.waitForUnchoke(unchokeTimeoutMs);
       }
 
-      const requestLength = Math.min(blockSize, pieceSize - begin);
+      queueRequests();
+      if (inflight.size === 0) {
+        if (queued >= missingBlocks.length) break;
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+
       // eslint-disable-next-line no-await-in-loop
-      const block = await this.requestBlock(index, begin, requestLength, timeoutMs);
-      block.copy(output, begin);
+      const result = await Promise.race(inflight.values());
+      inflight.delete(result.begin);
+      emitRequestState();
+
+      if (!result.ok) {
+        throw result.err;
+      }
+
+      result.block.copy(pieceBuffer, result.begin);
+      const isNewBlock = !receivedOffsets.has(result.begin);
+      if (isNewBlock) {
+        receivedOffsets.add(result.begin);
+      }
 
       if (typeof options.onBlock === 'function') {
-        options.onBlock(block.length);
+        options.onBlock(result.block.length, {
+          index,
+          begin: result.begin,
+          isNewBlock,
+        });
       }
     }
 
-    return output;
+    if (receivedOffsets.size < totalBlocks) {
+      throw new Error(`Piece ${index} incomplete from ${this.peer.ip}:${this.peer.port}`);
+    }
+
+    return pieceBuffer;
   }
 
   onData(chunk) {
@@ -792,6 +918,11 @@ class PeerClient extends EventEmitter {
 
     const waiters = this.pendingUnchoke.splice(0, this.pendingUnchoke.length);
     for (const waiter of waiters) {
+      waiter.reject(err);
+    }
+
+    const bitfieldWaiters = this.pendingBitfield.splice(0, this.pendingBitfield.length);
+    for (const waiter of bitfieldWaiters) {
       waiter.reject(err);
     }
 

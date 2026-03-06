@@ -10,7 +10,7 @@ const { downloadTorrent, formatBytes, generatePeerId } = require('./bt/engine');
 const { parsePeerEndpoint } = require('./bt/peer_utils');
 
 function printUsage() {
-  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>              Path to .torrent file\n  --magnet <uri>                Magnet URI (supports btih + tr)\n  --out <dir>                   Output directory (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --port <num>                  Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>              Add direct peer (repeatable)\n  --transport <mode>            utp-preferred|auto|tcp|utp (default: utp-preferred)\n  --net-profile <name>          auto|default|cn (default: cn)\n  --no-transport-fallback       Disable per-peer transport fallback\n  --utp-connect-timeout-ms      uTP connect timeout (default: 2500)\n  --utp-retransmit-ms           uTP retransmit timeout (default: 900)\n  --max-peer-concurrency <num>  Max peers dialed in parallel per round (default: 6)\n  --progress-file <path>        Override progress file path\n  --timeout-ms <num>            Peer/tracker timeout ms (default: 10000)\n  --block-size <num>            Request block size bytes (default: 16384)\n  --max-rounds <num>            Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>       DHT query cap (default: 40)\n  --max-dht-peers <num>         DHT peer cap (default: 200)\n  --max-utp-probes <num>        uTP connectivity probe cap (default: 20)\n  --no-dht                      Disable DHT peer discovery\n  --no-pex                      Disable PEX peer discovery\n  --no-utp-probe                Disable uTP connectivity probing\n  --no-resume                   Ignore existing progress file\n  --self-test                   Run local synthetic self-test and exit\n  --help                        Show this help\n`);
+  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>              Path to .torrent file\n  --magnet <uri>                Magnet URI (supports btih + tr)\n  --out <dir>                   Output directory (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --port <num>                  Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>              Add direct peer (repeatable)\n  --transport <mode>            utp-preferred|auto|tcp|utp (default: utp-preferred)\n  --net-profile <name>          auto|default|cn (default: cn)\n  --prefer-ipv6                 Prefer IPv6 peers when available\n  --no-transport-fallback       Disable per-peer transport fallback\n  --utp-connect-timeout-ms      uTP connect timeout (default: 2500)\n  --utp-retransmit-ms           uTP retransmit timeout (default: 900)\n  --max-peer-concurrency <num>  Max peers dialed in parallel per round (default: 6)\n  --progress-file <path>        Override progress file path\n  --timeout-ms <num>            Peer/tracker timeout ms (default: 10000)\n  --block-size <num>            Request block size bytes (default: 16384)\n  --max-rounds <num>            Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>       DHT query cap (default: 40)\n  --max-dht-peers <num>         DHT peer cap (default: 200)\n  --max-utp-probes <num>        uTP connectivity probe cap (default: 20)\n  --no-dht                      Disable DHT peer discovery\n  --no-pex                      Disable PEX peer discovery\n  --no-utp-probe                Disable uTP connectivity probing\n  --no-resume                   Ignore existing progress file\n  --self-test                   Run local synthetic self-test and exit\n  --help                        Show this help\n`);
 }
 
 function parseIntStrict(value, fieldName) {
@@ -53,6 +53,7 @@ function parseArgs(argv) {
     maxPeerConcurrency: 6,
     transportMode: 'utp-preferred',
     netProfile: 'cn',
+    preferIpv6: false,
     allowTransportFallback: true,
     utpConnectTimeoutMs: 2500,
     utpRetransmitTimeoutMs: 900,
@@ -93,6 +94,10 @@ function parseArgs(argv) {
     }
     if (arg === '--no-transport-fallback') {
       args.allowTransportFallback = false;
+      continue;
+    }
+    if (arg === '--prefer-ipv6') {
+      args.preferIpv6 = true;
       continue;
     }
 
@@ -292,7 +297,7 @@ function createStatusPrinter() {
       line = `Metadata: stage ${status.metadataStage || '-'} peers ${status.peersKnown} tried ${status.metadataPeersTried || 0}`;
     } else if (status.phase === 'downloading' || status.phase === 'verifying') {
       const transport = status.currentTransport || '-';
-      line = `Progress ${status.percent.toFixed(2)}% ${formatBytes(status.visibleDone)}/${formatBytes(status.totalLength)} Speed ${formatBytes(status.speedBytes)}/s pieces ${status.completedPieces}/${status.pieceCount} peers ${status.peersSucceeded}/${status.peersTried} transport ${transport}`;
+      line = `Progress ${status.percent.toFixed(2)}% ${formatBytes(status.visibleDone)}/${formatBytes(status.totalLength)} Speed ${formatBytes(status.speedBytes)}/s pieces ${status.completedPieces}/${status.pieceCount} peers ${status.activeDownloadPeers || 0}/${status.effectivePeers || 0}/${status.peersTried} inflightReq ${status.inflightRequests || 0} transport ${transport}`;
     } else if (status.phase === 'completed') {
       line = 'Completed';
     } else if (status.phase === 'stopped') {
@@ -347,6 +352,7 @@ async function runCliDownload(args) {
       maxDhtPeers: args.maxDhtPeers,
       maxUtpProbes: args.maxUtpProbes,
       maxPeerConcurrency: args.maxPeerConcurrency,
+      preferIpv6: args.preferIpv6,
       transportMode: args.transportMode,
       netProfile: args.netProfile,
       allowTransportFallback: args.allowTransportFallback,

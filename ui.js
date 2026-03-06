@@ -12,7 +12,7 @@ const url = require('url');
 const { TaskManager } = require('./bt/task_manager');
 
 function printUsage() {
-  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>          Listen host (default: 127.0.0.1)\n  --port <num>           Listen port (default: 3030)\n  --downloads <dir>      Default output directory for tasks (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --ui-dir <dir>         Static UI directory (default: ./ui)\n  --net-profile <name>   auto|default|cn (default: cn)\n`);
+  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>          Listen host (default: 127.0.0.1)\n  --port <num>           Listen port (default: 3030)\n  --downloads <dir>      Default output directory for tasks (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --ui-dir <dir>         Static UI directory (default: ./ui)\n  --net-profile <name>   auto|default|cn (default: cn)\n  --prefer-ipv6          Prefer IPv6 peers by default for new tasks\n`);
 }
 
 function parseArgs(argv) {
@@ -22,6 +22,7 @@ function parseArgs(argv) {
     downloadsDir: '/mnt/bt_share_192_168_1_140_1/BT',
     uiDir: path.resolve(process.cwd(), 'ui'),
     netProfile: 'cn',
+    preferIpv6: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -80,6 +81,11 @@ function parseArgs(argv) {
     }
     if (arg.startsWith('--net-profile=')) {
       args.netProfile = String(arg.slice('--net-profile='.length) || '').trim().toLowerCase();
+      continue;
+    }
+
+    if (arg === '--prefer-ipv6') {
+      args.preferIpv6 = true;
       continue;
     }
 
@@ -247,10 +253,13 @@ async function handleApi(req, res, taskManager, pathname) {
 
     try {
       const outDir = typeof body.outDir === 'string' ? body.outDir : '';
+      const taskOptions = {
+        preferIpv6: body && body.preferIpv6 === true,
+      };
       let task;
 
       if (typeof body.magnet === 'string' && body.magnet.trim()) {
-        task = taskManager.createFromMagnet(body.magnet.trim(), outDir);
+        task = taskManager.createFromMagnet(body.magnet.trim(), outDir, taskOptions);
       } else if (typeof body.torrentBase64 === 'string' && body.torrentBase64.trim()) {
         const torrentBuffer = Buffer.from(body.torrentBase64, 'base64');
         if (!Buffer.isBuffer(torrentBuffer) || torrentBuffer.length === 0) {
@@ -258,7 +267,7 @@ async function handleApi(req, res, taskManager, pathname) {
         }
 
         const torrentName = typeof body.torrentName === 'string' ? body.torrentName : '';
-        task = taskManager.createFromTorrentBuffer(torrentBuffer, torrentName, outDir);
+        task = taskManager.createFromTorrentBuffer(torrentBuffer, torrentName, outDir, taskOptions);
       } else {
         throw new Error('Request must include magnet or torrentBase64');
       }
@@ -375,6 +384,7 @@ async function main() {
   const taskManager = new TaskManager({
     baseOutDir: args.downloadsDir,
     netProfile: args.netProfile,
+    preferIpv6: args.preferIpv6 === true,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -406,6 +416,7 @@ async function main() {
     console.log(`BT Web UI available at http://${args.host}:${args.port}/`);
     console.log(`Default output dir: ${args.downloadsDir}`);
     console.log(`Network profile: ${args.netProfile}`);
+    console.log(`Prefer IPv6: ${args.preferIpv6 ? 'on' : 'off'}`);
   });
 
   process.on('SIGINT', () => {

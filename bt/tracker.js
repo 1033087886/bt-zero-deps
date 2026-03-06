@@ -3,6 +3,7 @@
 const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
+const dns = require('dns');
 const { URL } = require('url');
 
 const { decode } = require('./bencode');
@@ -183,8 +184,51 @@ function dedupePeers(peers) {
   });
 }
 
+function countPeersByFamily(peers) {
+  const output = {
+    ipv4: 0,
+    ipv6: 0,
+    unknown: 0,
+  };
+
+  for (const peer of peers || []) {
+    const family = peer && typeof peer.family === 'string' ? peer.family : 'unknown';
+    if (family === 'ipv4') output.ipv4 += 1;
+    else if (family === 'ipv6') output.ipv6 += 1;
+    else output.unknown += 1;
+  }
+
+  return output;
+}
+
+function prioritizePeersByFamily(peers, preferIpv6) {
+  if (!Array.isArray(peers) || peers.length <= 1) return peers;
+
+  const preferred = [];
+  const fallback = [];
+  for (const peer of peers) {
+    if (!peer || typeof peer !== 'object') {
+      fallback.push(peer);
+      continue;
+    }
+
+    if (preferIpv6 === true) {
+      if (peer.family === 'ipv6') preferred.push(peer);
+      else fallback.push(peer);
+    } else {
+      if (peer.family === 'ipv4') preferred.push(peer);
+      else fallback.push(peer);
+    }
+  }
+
+  return [...preferred, ...fallback];
+}
+
 function buildHttpAnnounceURL(trackerURL, params) {
   const base = new URL(trackerURL);
+  const numwant = Number.isInteger(params.numwant) && params.numwant > 0
+    ? params.numwant
+    : 80;
   const query = [
     `info_hash=${percentEncodeBinary(params.infoHash)}`,
     `peer_id=${percentEncodeBinary(params.peerId)}`,
@@ -193,7 +237,7 @@ function buildHttpAnnounceURL(trackerURL, params) {
     `downloaded=${params.downloaded}`,
     `left=${params.left}`,
     'compact=1',
-    'numwant=50',
+    `numwant=${numwant}`,
   ];
 
   if (params.event) {
@@ -229,7 +273,7 @@ function httpGetBuffer(urlObject, timeoutMs) {
   });
 }
 
-async function announceHttp(trackerURL, params, timeoutMs = 8000) {
+async function announceHttp(trackerURL, params, timeoutMs = 8000, options = {}) {
   const urlObject = buildHttpAnnounceURL(trackerURL, params);
   const body = await httpGetBuffer(urlObject, timeoutMs);
 
@@ -257,9 +301,10 @@ async function announceHttp(trackerURL, params, timeoutMs = 8000) {
     transports: ['tcp', 'utp'],
   });
 
+  const deduped = dedupePeers([...peersV4, ...peersV6]);
   return {
     interval: typeof response.interval === 'number' ? response.interval : 0,
-    peers: dedupePeers([...peersV4, ...peersV6]),
+    peers: prioritizePeersByFamily(deduped, options.preferIpv6 === true),
   };
 }
 
@@ -308,7 +353,53 @@ function sendUdpAndReceive(socket, message, port, host, timeoutMs) {
   });
 }
 
-function parseUdpTrackerAddress(trackerURL) {
+async function resolveTrackerHost(host, preferIpv6 = false) {
+  const directFamily = detectIpFamily(host);
+  if (directFamily === 'ipv4' || directFamily === 'ipv6') {
+    return {
+      host,
+      family: directFamily,
+      resolvedHost: host,
+    };
+  }
+
+  let answers = [];
+  try {
+    answers = await dns.promises.lookup(host, {
+      all: true,
+      verbatim: true,
+    });
+  } catch (_) {
+    answers = [];
+  }
+  if (!Array.isArray(answers) || answers.length === 0) {
+    return {
+      host,
+      family: 'unknown',
+      resolvedHost: host,
+    };
+  }
+
+  const sorted = answers.slice().sort((a, b) => {
+    if (preferIpv6) {
+      if (a.family === 6 && b.family !== 6) return -1;
+      if (b.family === 6 && a.family !== 6) return 1;
+      return 0;
+    }
+    if (a.family === 4 && b.family !== 4) return -1;
+    if (b.family === 4 && a.family !== 4) return 1;
+    return 0;
+  });
+
+  const selected = sorted[0];
+  return {
+    host,
+    family: selected.family === 6 ? 'ipv6' : 'ipv4',
+    resolvedHost: selected.address,
+  };
+}
+
+async function parseUdpTrackerAddress(trackerURL, options = {}) {
   const parsed = new URL(trackerURL);
   const host = parsed.hostname;
   const port = Number(parsed.port || 80);
@@ -317,12 +408,15 @@ function parseUdpTrackerAddress(trackerURL) {
     throw new Error(`Invalid UDP tracker URL: ${trackerURL}`);
   }
 
-  const family = detectIpFamily(host);
+  const resolved = await resolveTrackerHost(host, options.preferIpv6 === true);
+  const family = resolved.family;
+  const resolvedHost = resolved.resolvedHost;
   const socketType = family === 'ipv6' ? 'udp6' : 'udp4';
   const bindHost = family === 'ipv6' ? '::' : '0.0.0.0';
 
   return {
     host,
+    resolvedHost,
     port,
     family,
     socketType,
@@ -330,8 +424,8 @@ function parseUdpTrackerAddress(trackerURL) {
   };
 }
 
-async function announceUdp(trackerURL, params, timeoutMs = 8000) {
-  const tracker = parseUdpTrackerAddress(trackerURL);
+async function announceUdp(trackerURL, params, timeoutMs = 8000, options = {}) {
+  const tracker = await parseUdpTrackerAddress(trackerURL, options);
   const socket = dgram.createSocket(tracker.socketType);
 
   await new Promise((resolve, reject) => {
@@ -357,7 +451,7 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     connectReq.writeUInt32BE(0, 8);
     connectReq.writeUInt32BE(connectTx, 12);
 
-    const connectResp = await sendUdpAndReceive(socket, connectReq, tracker.port, tracker.host, timeoutMs);
+    const connectResp = await sendUdpAndReceive(socket, connectReq, tracker.port, tracker.resolvedHost, timeoutMs);
     if (connectResp.length < 16) {
       throw new Error('Short UDP connect response');
     }
@@ -386,7 +480,7 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
     announceReq.writeInt32BE(-1, 92); // num_want
     announceReq.writeUInt16BE(params.port, 96);
 
-    const announceResp = await sendUdpAndReceive(socket, announceReq, tracker.port, tracker.host, timeoutMs);
+    const announceResp = await sendUdpAndReceive(socket, announceReq, tracker.port, tracker.resolvedHost, timeoutMs);
     if (announceResp.length < 20) {
       throw new Error('Short UDP announce response');
     }
@@ -404,39 +498,41 @@ async function announceUdp(trackerURL, params, timeoutMs = 8000) {
       transports: ['tcp', 'utp'],
     });
 
+    const prioritized = prioritizePeersByFamily(peers, options.preferIpv6 === true);
     return {
       interval,
-      peers,
+      peers: prioritized,
     };
   } finally {
     socket.close();
   }
 }
 
-async function announceTracker(trackerURL, params, timeoutMs = 8000) {
+async function announceTracker(trackerURL, params, timeoutMs = 8000, options = {}) {
   const lowered = trackerURL.toLowerCase();
   if (lowered.startsWith('http://') || lowered.startsWith('https://')) {
-    return announceHttp(trackerURL, params, timeoutMs);
+    return announceHttp(trackerURL, params, timeoutMs, options);
   }
   if (lowered.startsWith('udp://')) {
-    return announceUdp(trackerURL, params, timeoutMs);
+    return announceUdp(trackerURL, params, timeoutMs, options);
   }
   throw new Error(`Unsupported tracker protocol: ${trackerURL}`);
 }
 
-async function announceTrackers(trackers, params, timeoutMs = 8000) {
+async function announceTrackers(trackers, params, timeoutMs = 8000, options = {}) {
   const results = [];
   const allPeers = [];
 
   for (const trackerURL of trackers) {
     try {
       // eslint-disable-next-line no-await-in-loop
-      const result = await announceTracker(trackerURL, params, timeoutMs);
+      const result = await announceTracker(trackerURL, params, timeoutMs, options);
       allPeers.push(...result.peers);
       results.push({
         tracker: trackerURL,
         ok: true,
         peerCount: result.peers.length,
+        peerCountByFamily: countPeersByFamily(result.peers),
         interval: result.interval,
       });
     } catch (err) {

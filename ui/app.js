@@ -17,6 +17,7 @@
     torrentInput: document.getElementById('torrentInput'),
     outDirInput: document.getElementById('outDirInput'),
     autoStartInput: document.getElementById('autoStartInput'),
+    preferIpv6Input: document.getElementById('preferIpv6Input'),
     createError: document.getElementById('createError'),
     createBtn: document.getElementById('createBtn'),
 
@@ -206,11 +207,19 @@
       metricCard('Progress', formatPercent(status.percent || 0)),
       metricCard('Speed', `${formatBytes(status.speedBytes || 0)}/s`),
       metricCard('Peers', `${status.peersSucceeded || 0} / ${status.peersTried || 0}`),
+      metricCard('Active Peers', `${status.activeDownloadPeers || 0}`),
+      metricCard('Effective Peers', `${status.effectivePeers || 0}`),
+      metricCard('Penalized Peers', `${status.penalizedPeers || 0}`),
       metricCard('Known Peers', `${status.peersKnown || 0}`),
       metricCard('Pieces', `${status.completedPieces || 0} / ${status.pieceCount || 0}`),
       metricCard('Downloaded', `${formatBytes(status.visibleDone || 0)} / ${formatBytes(status.totalLength || 0)}`),
+      metricCard('Verified/Inflight', `${formatBytes(status.verifiedBytes || 0)} / ${formatBytes(status.inflightBytes || 0)}`),
+      metricCard('Inflight Req', `${status.inflightRequests || 0} (max ${status.maxInflightRequests || 0})`),
+      metricCard('Pipeline Depth', `${status.pipelineDepth || 0}`),
       metricCard('uTP Reachable', `${status.utpReachable || 0} / ${status.utpProbed || 0}`),
       metricCard('Mode', status.transportMode || '-'),
+      metricCard('Prefer IPv6', status.runtimePreferIpv6 ? 'yes' : 'no'),
+      metricCard('Task Prefer IPv6', task.preferIpv6 ? 'yes' : 'no'),
       metricCard('Metadata Stage', status.metadataStage || '-'),
       metricCard('Metadata Strategy', status.metadataStrategy || '-'),
       metricCard('Metadata Tried', `${status.metadataPeersTried || 0} / ${status.peersKnown || 0}`),
@@ -219,8 +228,13 @@
       metricCard('Last Success', formatPeer(status.lastSuccessfulPeer)),
       metricCard('Known Sources', formatCounts(status.peerInventoryBySource)),
       metricCard('Known Families', formatCounts(status.peerInventoryByFamily)),
+      metricCard('Attempt Families', formatCounts(status.peerAttemptsByFamily)),
+      metricCard('Success Families', formatCounts(status.peerSuccessByFamily)),
+      metricCard('Active Families', formatCounts(status.peerActiveByFamily)),
+      metricCard('Connected Families', formatCounts(status.peerConnectedByFamily)),
       metricCard('Transport Attempts', formatCounts(status.transportAttempts)),
       metricCard('Transport Success', formatCounts(status.transportSuccess)),
+      metricCard('Peer Pipelines', formatCounts(status.activePeerPipelines)),
     ];
 
     els.metricCards.innerHTML = metrics.join('');
@@ -348,6 +362,7 @@
     const mode = getSelectedInputMode();
     const outDir = els.outDirInput.value.trim();
     const autoStart = Boolean(els.autoStartInput.checked);
+    const preferIpv6 = Boolean(els.preferIpv6Input && els.preferIpv6Input.checked);
 
     els.createBtn.disabled = true;
     els.createBtn.textContent = 'Creating...';
@@ -365,6 +380,7 @@
           magnet,
           outDir,
           autoStart,
+          preferIpv6,
         };
       } else {
         const file = els.torrentInput.files && els.torrentInput.files[0];
@@ -378,6 +394,7 @@
           torrentBase64: arrayBufferToBase64(arrayBuffer),
           outDir,
           autoStart,
+          preferIpv6,
         };
       }
 
