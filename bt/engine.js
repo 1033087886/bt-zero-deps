@@ -14,6 +14,8 @@ const { DhtClient } = require('./dht');
 const { probeUtpConnectivity } = require('./utp');
 const { normalizePeer, normalizeTransportList } = require('./peer_utils');
 
+const TRACKER_PEER_BOOTSTRAP_THRESHOLD = 5;
+
 class StopRequestedError extends Error {
   constructor() {
     super('Download stopped by user');
@@ -791,6 +793,7 @@ async function downloadTorrent(inputOptions = {}) {
     let magnetSeedPeers = normalizePeerSet(resolvedMeta.initialPeers || [], '');
     const probedUtp = new Set();
     const inflightPieces = new Set();
+    let dhtLookupInFlight = null;
 
     const addDiscoveredPeers = (peers, source) => {
       if (!Array.isArray(peers) || peers.length === 0) return;
@@ -803,6 +806,36 @@ async function downloadTorrent(inputOptions = {}) {
         discoveredDhtPeers = dedupePeers([...discoveredDhtPeers, ...normalized]);
         state.peersFromDht = discoveredDhtPeers.length;
       }
+    };
+
+    const collectRoundPeers = (trackerPeers) => dedupePeers([
+      ...manualPeers,
+      ...magnetSeedPeers,
+      ...trackerPeers,
+      ...discoveredDhtPeers,
+      ...discoveredPexPeers,
+    ]);
+
+    const runDhtLookup = (reason) => {
+      if (!options.enableDht || meta.isPrivate) return Promise.resolve(null);
+      if (dhtLookupInFlight) return dhtLookupInFlight;
+
+      dhtLookupInFlight = (async () => {
+        try {
+          const dhtResult = await collectDhtPeers(meta.infoHash, options);
+          addDiscoveredPeers(dhtResult.peers, 'dht');
+          logger.log(`[dht] queried=${dhtResult.queriedCount} peers=${dhtResult.peers.length} reason=${reason}`);
+          emitStatus(meta, completed, progressPath);
+          return dhtResult;
+        } catch (err) {
+          logger.log(`[dht] round lookup failed (${reason}): ${err.message}`);
+          return null;
+        } finally {
+          dhtLookupInFlight = null;
+        }
+      })();
+
+      return dhtLookupInFlight;
     };
 
     for (let round = 1; round <= options.maxRounds; round += 1) {
@@ -836,23 +869,21 @@ async function downloadTorrent(inputOptions = {}) {
 
       startedAnnounced = true;
 
-      if (options.enableDht && !meta.isPrivate && (round === 1 || trackerPeers.length < 5)) {
-        try {
-          const dhtResult = await collectDhtPeers(meta.infoHash, options);
-          addDiscoveredPeers(dhtResult.peers, 'dht');
-          logger.log(`[dht] queried=${dhtResult.queriedCount} peers=${dhtResult.peers.length}`);
-        } catch (err) {
-          logger.log(`[dht] round lookup failed: ${err.message}`);
-        }
+      const shouldQueryDht = options.enableDht
+        && !meta.isPrivate
+        && (round === 1 || trackerPeers.length < TRACKER_PEER_BOOTSTRAP_THRESHOLD);
+      const deferDhtForStartup = shouldQueryDht
+        && round === 1
+        && trackerPeers.length >= TRACKER_PEER_BOOTSTRAP_THRESHOLD;
+
+      let dhtLookupPromise = null;
+      if (shouldQueryDht && !deferDhtForStartup) {
+        dhtLookupPromise = runDhtLookup(`round-${round}-pre-dial`);
+      } else if (deferDhtForStartup) {
+        logger.log(`[dht] defer until dial starts: tracker peers=${trackerPeers.length}`);
       }
 
-      const peers = dedupePeers([
-        ...manualPeers,
-        ...magnetSeedPeers,
-        ...trackerPeers,
-        ...discoveredDhtPeers,
-        ...discoveredPexPeers,
-      ]);
+      let peers = collectRoundPeers(trackerPeers);
 
       state.peersKnown = peers.length;
       state.peerInventoryBySource = summarizePeersBy(peers, (peer) => peer.source || 'unknown');
@@ -860,8 +891,21 @@ async function downloadTorrent(inputOptions = {}) {
       emitStatus(meta, completed, progressPath);
 
       if (peers.length === 0) {
-        logger.log('[peer] no peers available in this round');
-        continue;
+        if (shouldQueryDht) {
+          dhtLookupPromise = dhtLookupPromise || runDhtLookup(`round-${round}-bootstrap`);
+          await dhtLookupPromise;
+          peers = collectRoundPeers(trackerPeers);
+
+          state.peersKnown = peers.length;
+          state.peerInventoryBySource = summarizePeersBy(peers, (peer) => peer.source || 'unknown');
+          state.peerInventoryByFamily = summarizePeersBy(peers, (peer) => peer.family || 'unknown');
+          emitStatus(meta, completed, progressPath);
+        }
+
+        if (peers.length === 0) {
+          logger.log('[peer] no peers available in this round');
+          continue;
+        }
       }
 
       const maybeAdjustTransportBias = (sourceReason) => {
@@ -983,7 +1027,15 @@ async function downloadTorrent(inputOptions = {}) {
         })());
       }
 
+      if (deferDhtForStartup) {
+        runDhtLookup(`round-${round}-post-dial`);
+      }
+
       await Promise.all(workers);
+    }
+
+    if (dhtLookupInFlight) {
+      await dhtLookupInFlight;
     }
 
     const done = countCompleted(completed) === meta.pieceCount;

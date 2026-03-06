@@ -26,6 +26,23 @@ Verification log (2026-03-06)
 
    Result: PASS (exit code 0)
 
+3) Directional startup strategy check (official Debian torrent, default mode with DHT enabled)
+   Target:
+   - Verify first-round startup is no longer blocked by DHT when tracker already has peers.
+   - Verify whether `first_block_received` and `first_piece_verified` appear in default mode (without `--no-dht`).
+
+   Attempted commands:
+   curl -fL --max-time 30 -o test-downloads/debian-netinst-amd64.iso.torrent https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-12.5.0-amd64-netinst.iso.torrent
+   node bt.js --torrent test-downloads/debian-netinst-amd64.iso.torrent --out test-downloads
+
+   Output:
+   curl: (6) Could not resolve host: cdimage.debian.org
+
+   Result in this sandbox:
+   - Official Debian torrent download test could not be executed because outbound network/DNS is unavailable.
+   - `first_block_received`: NO (test not executable in this environment)
+   - `first_piece_verified`: NO (test not executable in this environment)
+
 Coverage included by self-test:
 - Offline parser/protocol checks, including compact peers, compact peers6, peer endpoint IPv4/IPv6 parsing.
 - Synthetic uTP packet encode/decode checks.
@@ -36,4 +53,5 @@ Coverage included by self-test:
 Environment notes:
 - Current sandbox blocks local listen/bind (`EPERM`), so optional local socket integrations are automatically skipped with explicit reasons.
 - Current sandbox does not expose usable IPv6 loopback listener (`::1`) for runtime verification.
+- Current sandbox also blocks outbound internet access (DNS/connect), so public tracker/DHT live tests cannot run here.
 - In normal local environment (non-sandbox), rerun `node bt.js --self-test` to exercise full optional TCP/uTP/IPv6 local integrations.

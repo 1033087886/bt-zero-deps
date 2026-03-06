@@ -13,6 +13,7 @@
 - tracker：HTTP/HTTPS/UDP announce
 - DHT（MVP）：`get_peers` 递归查询
 - PEX（MVP）：`ut_pex` peers 注入
+- 启动策略（首轮）：若 tracker 已返回足量 peers（当前阈值 5），优先立即拨号 tracker peers；DHT 延后到拨号启动后后台补充，不再阻塞首块下载启动；若本轮无 peers，仍会等待一次 DHT 结果兜底
 - piece SHA1 校验、断点续传、进度持久化
 - Web UI 任务管理：创建/查看/启动/停止/恢复
 
