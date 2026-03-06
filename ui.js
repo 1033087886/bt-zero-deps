@@ -12,7 +12,7 @@ const url = require('url');
 const { TaskManager } = require('./bt/task_manager');
 
 function printUsage() {
-  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>       Listen host (default: 127.0.0.1)\n  --port <num>        Listen port (default: 3030)\n  --downloads <dir>   Default output directory for tasks (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --ui-dir <dir>      Static UI directory (default: ./ui)\n`);
+  console.log(`BT Web UI Server (zero deps)\n\nUsage:\n  node ui.js [--host <host>] [--port <num>] [--downloads <dir>] [--ui-dir <dir>]\n\nOptions:\n  --host <host>          Listen host (default: 127.0.0.1)\n  --port <num>           Listen port (default: 3030)\n  --downloads <dir>      Default output directory for tasks (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --ui-dir <dir>         Static UI directory (default: ./ui)\n  --net-profile <name>   auto|default|cn (default: cn)\n`);
 }
 
 function parseArgs(argv) {
@@ -21,6 +21,7 @@ function parseArgs(argv) {
     port: 3030,
     downloadsDir: '/mnt/bt_share_192_168_1_140_1/BT',
     uiDir: path.resolve(process.cwd(), 'ui'),
+    netProfile: 'cn',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -73,11 +74,25 @@ function parseArgs(argv) {
       continue;
     }
 
+    if (arg === '--net-profile') {
+      args.netProfile = String(takeValue() || '').trim().toLowerCase();
+      continue;
+    }
+    if (arg.startsWith('--net-profile=')) {
+      args.netProfile = String(arg.slice('--net-profile='.length) || '').trim().toLowerCase();
+      continue;
+    }
+
     throw new Error(`Unknown argument: ${arg}`);
   }
 
   if (!Number.isInteger(args.port) || args.port <= 0 || args.port > 65535) {
     throw new Error(`Invalid --port: ${args.port}`);
+  }
+
+  const validNetProfiles = new Set(['auto', 'default', 'cn']);
+  if (!validNetProfiles.has(args.netProfile)) {
+    throw new Error(`Invalid --net-profile: ${args.netProfile}`);
   }
 
   return args;
@@ -359,6 +374,7 @@ async function main() {
 
   const taskManager = new TaskManager({
     baseOutDir: args.downloadsDir,
+    netProfile: args.netProfile,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -389,6 +405,7 @@ async function main() {
   server.listen(args.port, args.host, () => {
     console.log(`BT Web UI available at http://${args.host}:${args.port}/`);
     console.log(`Default output dir: ${args.downloadsDir}`);
+    console.log(`Network profile: ${args.netProfile}`);
   });
 
   process.on('SIGINT', () => {

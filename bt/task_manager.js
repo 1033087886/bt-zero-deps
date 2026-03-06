@@ -262,6 +262,7 @@ class TaskManager {
         ? options.maxPeerConcurrency
         : 6,
       transportMode: typeof options.transportMode === 'string' ? options.transportMode : 'utp-preferred',
+      netProfile: typeof options.netProfile === 'string' ? options.netProfile : 'cn',
       allowTransportFallback: options.allowTransportFallback !== false,
       utpConnectTimeoutMs: Number.isInteger(options.utpConnectTimeoutMs) && options.utpConnectTimeoutMs > 0
         ? options.utpConnectTimeoutMs

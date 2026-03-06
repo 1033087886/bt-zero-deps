@@ -15,6 +15,18 @@ const { probeUtpConnectivity } = require('./utp');
 const { normalizePeer, normalizeTransportList } = require('./peer_utils');
 
 const TRACKER_PEER_BOOTSTRAP_THRESHOLD = 5;
+const VALID_NET_PROFILES = new Set(['default', 'cn']);
+const PUBLIC_TRACKER_BOOTSTRAP = Object.freeze([
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://tracker.openbittorrent.com:6969/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://tracker.internetwarriors.net:1337/announce',
+  'udp://tracker.moeking.me:6969/announce',
+  'udp://explodie.org:6969/announce',
+  'https://tracker.opentrackr.org:443/announce',
+  'http://tracker.openbittorrent.com:80/announce',
+]);
 
 class StopRequestedError extends Error {
   constructor() {
@@ -49,6 +61,56 @@ function formatBytes(bytes) {
 
   const text = value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value).toString();
   return `${text}${units[unit]}`;
+}
+
+function normalizeNetProfile(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!raw || raw === 'auto') return 'cn';
+  if (VALID_NET_PROFILES.has(raw)) return raw;
+  return 'cn';
+}
+
+function toPositiveInt(value, fallback) {
+  if (Number.isInteger(value) && value > 0) return value;
+  return fallback;
+}
+
+function dedupeTrackerURLs(trackers) {
+  const output = [];
+  const seen = new Set();
+  for (const item of trackers || []) {
+    if (typeof item !== 'string') continue;
+    const tracker = item.trim();
+    if (!tracker) continue;
+    if (seen.has(tracker)) continue;
+    seen.add(tracker);
+    output.push(tracker);
+  }
+  return output;
+}
+
+function buildMagnetTrackerPlan(trackers, options) {
+  const originalTrackers = dedupeTrackerURLs(trackers || []);
+  const bootstrapPool = dedupeTrackerURLs(options.metadataBootstrapTrackers || []);
+  const minTrackerCount = toPositiveInt(options.metadataTrackerBootstrapMin, 3);
+  const shouldBootstrap = options.enableMetadataTrackerBootstrap !== false
+    && originalTrackers.length < minTrackerCount;
+
+  const seen = new Set(originalTrackers);
+  const injectedTrackers = [];
+  if (shouldBootstrap) {
+    for (const tracker of bootstrapPool) {
+      if (seen.has(tracker)) continue;
+      seen.add(tracker);
+      injectedTrackers.push(tracker);
+    }
+  }
+
+  return {
+    trackers: dedupeTrackerURLs([...originalTrackers, ...injectedTrackers]),
+    originalTrackers,
+    injectedTrackers,
+  };
 }
 
 function generatePeerId() {
@@ -185,6 +247,13 @@ function statusSnapshot(meta, state, completed, progressPath, outDir, extra = {}
 
   return {
     phase: state.phase,
+    metadataStage: state.metadataStage || '',
+    metadataStrategy: state.metadataStrategy || '',
+    metadataPeersTried: state.metadataPeersTried || 0,
+    metadataTransportAttempts: state.metadataTransportAttempts || 0,
+    metadataPeersFailed: state.metadataPeersFailed || 0,
+    metadataTrackerCount: state.metadataTrackerCount || 0,
+    metadataTrackerBootstrapInjected: state.metadataTrackerBootstrapInjected || 0,
     round: state.round,
     torrentName: meta ? meta.name : state.torrentName || '',
     infoHashHex: meta ? meta.infoHashHex : state.infoHashHex || '',
@@ -275,19 +344,70 @@ async function collectDhtPeers(infoHash, options) {
   });
 }
 
-async function resolveMetadataFromMagnet(options, peerId, logger, state) {
+async function resolveMetadataFromMagnet(options, peerId, logger, state, emitMetadataStatus) {
   const magnet = parseMagnetURI(options.magnetURI);
   state.phase = 'metadata';
   state.infoHashHex = magnet.infoHashHex;
   state.torrentName = magnet.displayName || '(magnet)';
+  state.metadataStrategy = 'tracker-first';
+
+  const publishMetadataStage = (stage, details = {}) => {
+    state.metadataStage = stage;
+    if (Number.isInteger(details.metadataPeersTried) && details.metadataPeersTried >= 0) {
+      state.metadataPeersTried = details.metadataPeersTried;
+    }
+    if (Number.isInteger(details.metadataTransportAttempts) && details.metadataTransportAttempts >= 0) {
+      state.metadataTransportAttempts = details.metadataTransportAttempts;
+    }
+    if (Number.isInteger(details.metadataPeersFailed) && details.metadataPeersFailed >= 0) {
+      state.metadataPeersFailed = details.metadataPeersFailed;
+    }
+    if (Number.isInteger(details.candidatePeers) && details.candidatePeers >= 0) {
+      state.peersKnown = details.candidatePeers;
+    }
+    if (Number.isInteger(details.trackers) && details.trackers >= 0) {
+      state.metadataTrackerCount = details.trackers;
+    }
+    if (Number.isInteger(details.bootstrapInjected) && details.bootstrapInjected >= 0) {
+      state.metadataTrackerBootstrapInjected = details.bootstrapInjected;
+    }
+
+    const detailText = Object.keys(details)
+      .filter((key) => details[key] !== null && details[key] !== undefined && details[key] !== '')
+      .map((key) => `${key}=${details[key]}`)
+      .join(' ');
+    logger.log(detailText ? `[metadata-stage] ${stage} ${detailText}` : `[metadata-stage] ${stage}`);
+    logger.event('metadata-stage', {
+      stage,
+      ...details,
+    });
+
+    if (typeof emitMetadataStatus === 'function') {
+      emitMetadataStatus({
+        metadataStage: stage,
+        ...details,
+      });
+    }
+  };
 
   logger.log(`Magnet infohash: ${magnet.infoHashHex}`);
   logger.event('metadata-started', {
     infoHashHex: magnet.infoHashHex,
     trackers: magnet.trackers,
   });
+  publishMetadataStage('infohash-ready', {
+    trackers: magnet.trackers.length,
+  });
 
   throwIfStopped(options);
+
+  const trackerPlan = buildMagnetTrackerPlan(magnet.trackers, options);
+  const metadataTrackers = trackerPlan.trackers;
+  state.metadataTrackerCount = metadataTrackers.length;
+  state.metadataTrackerBootstrapInjected = trackerPlan.injectedTrackers.length;
+  if (trackerPlan.injectedTrackers.length > 0) {
+    logger.log(`[tracker] metadata bootstrap injected=${trackerPlan.injectedTrackers.length}`);
+  }
 
   const trackerParams = {
     infoHash: magnet.infoHash,
@@ -301,8 +421,12 @@ async function resolveMetadataFromMagnet(options, peerId, logger, state) {
 
   let trackerPeers = [];
   let trackerResults = [];
-  if (magnet.trackers.length > 0) {
-    const announced = await announceForPeers(magnet.trackers, trackerParams, options.timeoutMs);
+  if (metadataTrackers.length > 0) {
+    publishMetadataStage('tracker-announcing', {
+      trackers: metadataTrackers.length,
+      bootstrapInjected: trackerPlan.injectedTrackers.length,
+    });
+    const announced = await announceForPeers(metadataTrackers, trackerParams, options.metadataTrackerTimeoutMs);
     trackerPeers = announced.peers;
     trackerResults = announced.results;
 
@@ -310,95 +434,190 @@ async function resolveMetadataFromMagnet(options, peerId, logger, state) {
       if (item.ok) logger.log(`[tracker] ok ${item.tracker} peers=${item.peerCount}`);
       else logger.log(`[tracker] fail ${item.tracker} ${item.error}`);
     }
-  }
-
-  let dhtPeers = [];
-  if (options.enableDht !== false) {
-    try {
-      const dhtResult = await collectDhtPeers(magnet.infoHash, options);
-      dhtPeers = dhtResult.peers;
-      logger.log(`[dht] queried=${dhtResult.queriedCount} peers=${dhtPeers.length}`);
-    } catch (err) {
-      logger.log(`[dht] metadata lookup failed: ${err.message}`);
-    }
+  } else {
+    publishMetadataStage('tracker-unavailable', {
+      trackers: 0,
+    });
   }
 
   let candidatePeers = dedupePeers([
     ...normalizePeerSet(options.peers || [], 'manual'),
     ...normalizePeerSet(magnet.peerHints, 'magnet'),
     ...normalizePeerSet(trackerPeers, 'tracker'),
-    ...normalizePeerSet(dhtPeers, 'dht'),
   ]);
+  state.peerInventoryBySource = summarizePeersBy(candidatePeers, (peer) => peer.source || 'unknown');
+  state.peerInventoryByFamily = summarizePeersBy(candidatePeers, (peer) => peer.family || 'unknown');
+  publishMetadataStage('candidate-prepared', {
+    candidatePeers: candidatePeers.length,
+  });
 
-  logger.log(`[metadata] candidate peers=${candidatePeers.length}`);
+  logger.log(`[metadata] candidate peers=${candidatePeers.length} strategy=tracker-first`);
 
   const metadataErrors = [];
   let finalInfoRaw = null;
   let metadataSourcePeer = null;
+  let metadataFetchStats = null;
+  const trackerOnlyFirst = options.metadataTrackerOnlyFirst !== false;
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    throwIfStopped(options);
+  const runMetadataFetch = async (stageName, peers) => {
+    if (!Array.isArray(peers) || peers.length === 0) return null;
+    publishMetadataStage(stageName, {
+      candidatePeers: peers.length,
+    });
 
-    if (candidatePeers.length === 0) {
-      break;
-    }
+    // Keep metadata bootstrap on TCP-first with aggressive failure detection.
+    return fetchMetadataFromPeers({
+      infoHash: magnet.infoHash,
+      peerId,
+      peers,
+      timeoutMs: options.metadataConnectTimeoutMs,
+      extensionTimeoutMs: options.metadataExtensionTimeoutMs,
+      pieceTimeoutMs: options.metadataPieceTimeoutMs,
+      maxPeerConcurrency: options.maxMetadataPeerConcurrency,
+      transportMode: options.transportMode,
+      allowTransportFallback: options.allowTransportFallback,
+      utpConnectTimeoutMs: options.utpConnectTimeoutMs,
+      utpRetransmitTimeoutMs: options.utpRetransmitTimeoutMs,
+      preferTcpFirst: options.metadataPreferTcpFirst !== false,
+      onPexPeers: (peersFromPex) => {
+        candidatePeers = dedupePeers([
+          ...candidatePeers,
+          ...normalizePeerSet(peersFromPex, 'pex'),
+        ]);
+      },
+      onPeerAttempt: (peer, snapshot) => {
+        logger.log(`[metadata] peer-attempt ${snapshot.peersTried}/${snapshot.peersTotal} ${formatPeerLabel(peer)}`);
+        if (typeof emitMetadataStatus === 'function') {
+          emitMetadataStatus({
+            metadataPeersTried: snapshot.peersTried,
+            metadataTransportAttempts: snapshot.transportAttempts,
+          });
+        }
+      },
+      onPeerFailure: (peer, transport, _err, failureClass, snapshot) => {
+        logger.log(`[metadata] peer-fail ${formatPeerLabel(peer)} transport=${transport} class=${failureClass}`);
+        if (typeof emitMetadataStatus === 'function') {
+          emitMetadataStatus({
+            metadataPeersFailed: snapshot.peersFailed,
+            metadataTransportAttempts: snapshot.transportAttempts,
+          });
+        }
+      },
+    });
+  };
 
+  if (trackerOnlyFirst && candidatePeers.length > 0) {
     try {
-      // eslint-disable-next-line no-await-in-loop
-      const metadata = await fetchMetadataFromPeers({
-        infoHash: magnet.infoHash,
-        peerId,
-        peers: candidatePeers,
-        timeoutMs: options.timeoutMs,
-        transportMode: options.transportMode,
-        allowTransportFallback: options.allowTransportFallback,
-        utpConnectTimeoutMs: options.utpConnectTimeoutMs,
-        onPexPeers: (peers) => {
-          candidatePeers = dedupePeers([
-            ...candidatePeers,
-            ...normalizePeerSet(peers, 'pex'),
-          ]);
-        },
-      });
-
+      const metadata = await runMetadataFetch('tracker-only-fetch', candidatePeers);
+      if (!metadata) {
+        throw new Error('No peers available for tracker-only metadata fetch');
+      }
       finalInfoRaw = metadata.infoRaw;
       metadataSourcePeer = metadata.peer;
+      metadataFetchStats = metadata.stats || null;
       candidatePeers = dedupePeers([
         ...candidatePeers,
         ...normalizePeerSet(metadata.pexPeers || [], 'pex'),
       ]);
       metadataErrors.push(...metadata.errors);
-      break;
     } catch (err) {
       metadataErrors.push(...(Array.isArray(err.errors) ? err.errors : [err.message]));
+    }
+  }
 
-      if (attempt < 2 && options.enableDht !== false) {
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          const retryDht = await collectDhtPeers(magnet.infoHash, options);
-          candidatePeers = dedupePeers([
-            ...candidatePeers,
-            ...normalizePeerSet(retryDht.peers, 'dht'),
-          ]);
-          logger.log(`[dht] metadata retry peers=${retryDht.peers.length}`);
-        } catch (retryErr) {
-          metadataErrors.push(`dht-retry: ${retryErr.message}`);
+  if (!finalInfoRaw && !trackerOnlyFirst) {
+    try {
+      const metadata = await runMetadataFetch('metadata-fetch', candidatePeers);
+      if (!metadata) {
+        throw new Error('No peers available for metadata fetch');
+      }
+      finalInfoRaw = metadata.infoRaw;
+      metadataSourcePeer = metadata.peer;
+      metadataFetchStats = metadata.stats || null;
+      candidatePeers = dedupePeers([
+        ...candidatePeers,
+        ...normalizePeerSet(metadata.pexPeers || [], 'pex'),
+      ]);
+      metadataErrors.push(...metadata.errors);
+    } catch (err) {
+      metadataErrors.push(...(Array.isArray(err.errors) ? err.errors : [err.message]));
+    }
+  }
+
+  if (!finalInfoRaw && options.enableDht !== false) {
+    const dhtRetryRounds = toPositiveInt(options.metadataDhtRetryRounds, 1);
+    for (let round = 1; round <= dhtRetryRounds; round += 1) {
+      throwIfStopped(options);
+      publishMetadataStage('dht-bootstrap', {
+        dhtRound: round,
+      });
+
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const dhtResult = await collectDhtPeers(magnet.infoHash, {
+          ...options,
+          timeoutMs: options.metadataDhtTimeoutMs,
+        });
+        candidatePeers = dedupePeers([
+          ...candidatePeers,
+          ...normalizePeerSet(dhtResult.peers, 'dht'),
+        ]);
+        state.peerInventoryBySource = summarizePeersBy(candidatePeers, (peer) => peer.source || 'unknown');
+        state.peerInventoryByFamily = summarizePeersBy(candidatePeers, (peer) => peer.family || 'unknown');
+        logger.log(`[dht] metadata retry round=${round} queried=${dhtResult.queriedCount} peers=${dhtResult.peers.length}`);
+      } catch (retryErr) {
+        metadataErrors.push(`dht-retry-${round}: ${retryErr.message}`);
+        logger.log(`[dht] metadata retry failed round=${round} ${retryErr.message}`);
+      }
+
+      if (candidatePeers.length === 0) continue;
+
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const metadata = await runMetadataFetch(`dht-fetch-${round}`, candidatePeers);
+        if (!metadata) {
+          throw new Error('No peers available after DHT bootstrap');
         }
+        finalInfoRaw = metadata.infoRaw;
+        metadataSourcePeer = metadata.peer;
+        metadataFetchStats = metadata.stats || null;
+        candidatePeers = dedupePeers([
+          ...candidatePeers,
+          ...normalizePeerSet(metadata.pexPeers || [], 'pex'),
+        ]);
+        metadataErrors.push(...metadata.errors);
+        break;
+      } catch (err) {
+        metadataErrors.push(...(Array.isArray(err.errors) ? err.errors : [err.message]));
       }
     }
   }
 
   if (!finalInfoRaw) {
+    publishMetadataStage('metadata-failed', {
+      candidatePeers: candidatePeers.length,
+    });
     const error = new Error('Failed to fetch magnet metadata');
     error.details = metadataErrors;
     throw error;
   }
 
   const meta = parseInfoDictBuffer(finalInfoRaw, {
-    trackers: magnet.trackers,
+    trackers: metadataTrackers.length > 0 ? metadataTrackers : magnet.trackers,
   });
 
   logger.log(`[metadata] fetched from ${formatPeerLabel(metadataSourcePeer)}`);
+  if (metadataFetchStats) {
+    state.metadataPeersTried = metadataFetchStats.peersTried || state.metadataPeersTried || 0;
+    state.metadataTransportAttempts = metadataFetchStats.transportAttempts || state.metadataTransportAttempts || 0;
+    state.metadataPeersFailed = metadataFetchStats.peersFailed || state.metadataPeersFailed || 0;
+  }
+  publishMetadataStage('metadata-ready', {
+    candidatePeers: candidatePeers.length,
+    metadataPeersTried: state.metadataPeersTried || 0,
+    metadataTransportAttempts: state.metadataTransportAttempts || 0,
+    metadataPeersFailed: state.metadataPeersFailed || 0,
+  });
   logger.event('metadata-ready', {
     infoHashHex: meta.infoHashHex,
     name: meta.name,
@@ -410,11 +629,14 @@ async function resolveMetadataFromMagnet(options, peerId, logger, state) {
     meta,
     initialPeers: candidatePeers,
     trackerResults,
-    magnet,
+    magnet: {
+      ...magnet,
+      trackers: metadataTrackers.length > 0 ? metadataTrackers : magnet.trackers,
+    },
   };
 }
 
-async function resolveTorrentMeta(options, peerId, logger, state) {
+async function resolveTorrentMeta(options, peerId, logger, state, emitMetadataStatus) {
   if (options.torrentPath) {
     const meta = parseTorrentFile(options.torrentPath);
     state.infoHashHex = meta.infoHashHex;
@@ -442,7 +664,7 @@ async function resolveTorrentMeta(options, peerId, logger, state) {
   }
 
   if (options.magnetURI) {
-    return resolveMetadataFromMagnet(options, peerId, logger, state);
+    return resolveMetadataFromMagnet(options, peerId, logger, state, emitMetadataStatus);
   }
 
   throw new Error('Either torrentPath, torrentBuffer or magnetURI is required');
@@ -644,10 +866,23 @@ async function downloadFromPeer(peerInfo, context) {
 }
 
 function defaultOptions(input = {}) {
+  const timeoutMs = Number.isInteger(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : 10000;
+  const maxPeerConcurrency = Number.isInteger(input.maxPeerConcurrency) && input.maxPeerConcurrency > 0
+    ? input.maxPeerConcurrency
+    : 6;
+  const netProfile = normalizeNetProfile(input.netProfile);
+  const profileIsCn = netProfile === 'cn';
+
+  const metadataBootstrapTrackers = dedupeTrackerURLs(
+    Array.isArray(input.metadataBootstrapTrackers) && input.metadataBootstrapTrackers.length > 0
+      ? input.metadataBootstrapTrackers
+      : PUBLIC_TRACKER_BOOTSTRAP
+  );
+
   return {
     outDir: path.resolve(input.outDir || '/mnt/bt_share_192_168_1_140_1/BT'),
     port: Number.isInteger(input.port) && input.port > 0 ? input.port : 6881,
-    timeoutMs: Number.isInteger(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : 10000,
+    timeoutMs,
     blockSize: Number.isInteger(input.blockSize) && input.blockSize > 0 ? input.blockSize : 16 * 1024,
     maxRounds: Number.isInteger(input.maxRounds) && input.maxRounds > 0 ? input.maxRounds : 3,
     noResume: Boolean(input.noResume),
@@ -660,9 +895,7 @@ function defaultOptions(input = {}) {
     enablePex: input.enablePex !== false,
     enableUtpProbe: input.enableUtpProbe !== false,
     maxUtpProbes: Number.isInteger(input.maxUtpProbes) && input.maxUtpProbes > 0 ? input.maxUtpProbes : 20,
-    maxPeerConcurrency: Number.isInteger(input.maxPeerConcurrency) && input.maxPeerConcurrency > 0
-      ? input.maxPeerConcurrency
-      : 6,
+    maxPeerConcurrency,
     transportMode: typeof input.transportMode === 'string' ? input.transportMode : 'utp-preferred',
     allowTransportFallback: input.allowTransportFallback !== false,
     utpConnectTimeoutMs: Number.isInteger(input.utpConnectTimeoutMs) && input.utpConnectTimeoutMs > 0
@@ -677,6 +910,35 @@ function defaultOptions(input = {}) {
     torrentPath: input.torrentPath || '',
     torrentBuffer: input.torrentBuffer || null,
     magnetURI: input.magnetURI || '',
+    netProfile,
+    metadataPreferTcpFirst: input.metadataPreferTcpFirst !== false,
+    maxMetadataPeerConcurrency: Number.isInteger(input.maxMetadataPeerConcurrency) && input.maxMetadataPeerConcurrency > 0
+      ? input.maxMetadataPeerConcurrency
+      : Math.max(maxPeerConcurrency, profileIsCn ? 16 : 10),
+    metadataConnectTimeoutMs: Number.isInteger(input.metadataConnectTimeoutMs) && input.metadataConnectTimeoutMs > 0
+      ? input.metadataConnectTimeoutMs
+      : Math.min(timeoutMs, profileIsCn ? 4500 : 6500),
+    metadataExtensionTimeoutMs: Number.isInteger(input.metadataExtensionTimeoutMs) && input.metadataExtensionTimeoutMs > 0
+      ? input.metadataExtensionTimeoutMs
+      : Math.min(timeoutMs, profileIsCn ? 2200 : 3500),
+    metadataPieceTimeoutMs: Number.isInteger(input.metadataPieceTimeoutMs) && input.metadataPieceTimeoutMs > 0
+      ? input.metadataPieceTimeoutMs
+      : Math.min(timeoutMs, profileIsCn ? 2600 : 4000),
+    metadataDhtTimeoutMs: Number.isInteger(input.metadataDhtTimeoutMs) && input.metadataDhtTimeoutMs > 0
+      ? input.metadataDhtTimeoutMs
+      : timeoutMs,
+    metadataDhtRetryRounds: Number.isInteger(input.metadataDhtRetryRounds) && input.metadataDhtRetryRounds > 0
+      ? input.metadataDhtRetryRounds
+      : (profileIsCn ? 2 : 1),
+    metadataTrackerTimeoutMs: Number.isInteger(input.metadataTrackerTimeoutMs) && input.metadataTrackerTimeoutMs > 0
+      ? input.metadataTrackerTimeoutMs
+      : Math.min(timeoutMs, profileIsCn ? 6500 : timeoutMs),
+    metadataTrackerOnlyFirst: input.metadataTrackerOnlyFirst !== false,
+    enableMetadataTrackerBootstrap: input.enableMetadataTrackerBootstrap !== false,
+    metadataTrackerBootstrapMin: Number.isInteger(input.metadataTrackerBootstrapMin) && input.metadataTrackerBootstrapMin > 0
+      ? input.metadataTrackerBootstrapMin
+      : (profileIsCn ? 4 : 2),
+    metadataBootstrapTrackers,
   };
 }
 
@@ -687,6 +949,13 @@ async function downloadTorrent(inputOptions = {}) {
 
   const state = {
     phase: 'initializing',
+    metadataStage: '',
+    metadataStrategy: '',
+    metadataPeersTried: 0,
+    metadataTransportAttempts: 0,
+    metadataPeersFailed: 0,
+    metadataTrackerCount: 0,
+    metadataTrackerBootstrapInjected: 0,
     round: 0,
     torrentName: '',
     infoHashHex: '',
@@ -735,7 +1004,9 @@ async function downloadTorrent(inputOptions = {}) {
   try {
     throwIfStopped(options);
 
-    const resolvedMeta = await resolveTorrentMeta(options, peerId, logger, state);
+    const resolvedMeta = await resolveTorrentMeta(options, peerId, logger, state, (extra = {}) => {
+      emitStatus(null, null, '', extra);
+    });
     meta = resolvedMeta.meta;
     trackerHistory = trackerHistory.concat(resolvedMeta.trackerResults || []);
 

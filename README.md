@@ -14,6 +14,12 @@
 - DHT（MVP）：`get_peers` 递归查询
 - PEX（MVP）：`ut_pex` peers 注入
 - 启动策略（首轮）：若 tracker 已返回足量 peers（当前阈值 5），优先立即拨号 tracker peers；DHT 延后到拨号启动后后台补充，不再阻塞首块下载启动；若本轮无 peers，仍会等待一次 DHT 结果兜底
+- Magnet 元数据启动优化（国内网络友好）：
+  - 元数据阶段采用 `tracker-first`，不再默认先阻塞等待 DHT。
+  - 若 magnet 自带 tracker 稀少，可注入一组公开 tracker 作为 metadata bootstrap（可配置）。
+  - 元数据阶段默认 `TCP-first`，并发尝试更多候选 peer，失败快速淘汰并切换下一批。
+  - 对 `ut_metadata` 不支持、extension handshake 超时、连接秒断等失败会快速归类并提前放弃该 peer。
+  - “首个 metadata 获取”作为独立阶段输出：`metadata-stage`、`metadata-ready`。
 - piece SHA1 校验、断点续传、进度持久化
 - Web UI 任务管理：创建/查看/启动/停止/恢复/删除（删除时可选是否同时删除该任务本地文件与进度文件，且不会删除下载根目录本身）
 
@@ -64,6 +70,7 @@ node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..."
 - `--port <num>`
 - `--peer <ip:port>`（支持 `[ipv6]:port`）
 - `--transport <mode>`：`utp-preferred|auto|tcp|utp`
+- `--net-profile <name>`：`auto|default|cn`（默认 `cn`）
 - `--no-transport-fallback`
 - `--utp-connect-timeout-ms <num>`
 - `--utp-retransmit-ms <num>`
@@ -87,6 +94,8 @@ node bt.js --magnet "magnet:?xt=urn:btih:...&tr=udp://..."
 node ui.js --host 127.0.0.1 --port 3030
 ```
 
+可选：`--net-profile auto|default|cn`（默认 `cn`，会作用到 UI 创建的下载任务）
+
 打开：`http://127.0.0.1:3030/`
 
 默认下载目录：`/mnt/bt_share_192_168_1_140_1/BT`
@@ -98,6 +107,7 @@ UI 详情页新增可见：
 - peers 来源统计（tracker/dht/pex/manual/magnet）
 - peers 地址族统计（ipv4/ipv6）
 - transport 尝试/成功统计
+- metadata 阶段与策略（便于判断卡在 tracker、DHT 还是 peer 拉取）
 - peer 阶段日志：`tcp_connected / utp_connected / bt_handshake_ok / bitfield_seen / unchoked / first_block_received / first_piece_verified`
 
 ## 验证（建议完整执行）

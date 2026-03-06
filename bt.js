@@ -10,7 +10,7 @@ const { downloadTorrent, formatBytes, generatePeerId } = require('./bt/engine');
 const { parsePeerEndpoint } = require('./bt/peer_utils');
 
 function printUsage() {
-  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>              Path to .torrent file\n  --magnet <uri>                Magnet URI (supports btih + tr)\n  --out <dir>                   Output directory (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --port <num>                  Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>              Add direct peer (repeatable)\n  --transport <mode>            utp-preferred|auto|tcp|utp (default: utp-preferred)\n  --no-transport-fallback       Disable per-peer transport fallback\n  --utp-connect-timeout-ms      uTP connect timeout (default: 2500)\n  --utp-retransmit-ms           uTP retransmit timeout (default: 900)\n  --max-peer-concurrency <num>  Max peers dialed in parallel per round (default: 6)\n  --progress-file <path>        Override progress file path\n  --timeout-ms <num>            Peer/tracker timeout ms (default: 10000)\n  --block-size <num>            Request block size bytes (default: 16384)\n  --max-rounds <num>            Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>       DHT query cap (default: 40)\n  --max-dht-peers <num>         DHT peer cap (default: 200)\n  --max-utp-probes <num>        uTP connectivity probe cap (default: 20)\n  --no-dht                      Disable DHT peer discovery\n  --no-pex                      Disable PEX peer discovery\n  --no-utp-probe                Disable uTP connectivity probing\n  --no-resume                   Ignore existing progress file\n  --self-test                   Run local synthetic self-test and exit\n  --help                        Show this help\n`);
+  console.log(`BitTorrent MVP Downloader (Node.js zero-deps)\n\nUsage:\n  node bt.js --torrent <file.torrent> [--out <dir>]\n  node bt.js --magnet <magnet:?xt=...> [--out <dir>]\n\nOptions:\n  --torrent <path>              Path to .torrent file\n  --magnet <uri>                Magnet URI (supports btih + tr)\n  --out <dir>                   Output directory (default: /mnt/bt_share_192_168_1_140_1/BT)\n  --port <num>                  Local peer port for tracker announce (default: 6881)\n  --peer <ip:port>              Add direct peer (repeatable)\n  --transport <mode>            utp-preferred|auto|tcp|utp (default: utp-preferred)\n  --net-profile <name>          auto|default|cn (default: cn)\n  --no-transport-fallback       Disable per-peer transport fallback\n  --utp-connect-timeout-ms      uTP connect timeout (default: 2500)\n  --utp-retransmit-ms           uTP retransmit timeout (default: 900)\n  --max-peer-concurrency <num>  Max peers dialed in parallel per round (default: 6)\n  --progress-file <path>        Override progress file path\n  --timeout-ms <num>            Peer/tracker timeout ms (default: 10000)\n  --block-size <num>            Request block size bytes (default: 16384)\n  --max-rounds <num>            Tracker/peer retry rounds (default: 3)\n  --max-dht-queries <num>       DHT query cap (default: 40)\n  --max-dht-peers <num>         DHT peer cap (default: 200)\n  --max-utp-probes <num>        uTP connectivity probe cap (default: 20)\n  --no-dht                      Disable DHT peer discovery\n  --no-pex                      Disable PEX peer discovery\n  --no-utp-probe                Disable uTP connectivity probing\n  --no-resume                   Ignore existing progress file\n  --self-test                   Run local synthetic self-test and exit\n  --help                        Show this help\n`);
 }
 
 function parseIntStrict(value, fieldName) {
@@ -52,6 +52,7 @@ function parseArgs(argv) {
     maxUtpProbes: 20,
     maxPeerConcurrency: 6,
     transportMode: 'utp-preferred',
+    netProfile: 'cn',
     allowTransportFallback: true,
     utpConnectTimeoutMs: 2500,
     utpRetransmitTimeoutMs: 900,
@@ -229,6 +230,15 @@ function parseArgs(argv) {
       continue;
     }
 
+    if (arg === '--net-profile') {
+      args.netProfile = String(takeValue() || '').trim().toLowerCase();
+      continue;
+    }
+    if (arg.startsWith('--net-profile=')) {
+      args.netProfile = String(arg.slice('--net-profile='.length) || '').trim().toLowerCase();
+      continue;
+    }
+
     if (arg === '--utp-connect-timeout-ms') {
       args.utpConnectTimeoutMs = parsePositiveInt(takeValue(), 'utp-connect-timeout-ms');
       continue;
@@ -259,6 +269,11 @@ function parseArgs(argv) {
     throw new Error(`Invalid --transport mode: ${args.transportMode}`);
   }
 
+  const validNetProfiles = new Set(['auto', 'default', 'cn']);
+  if (!validNetProfiles.has(args.netProfile)) {
+    throw new Error(`Invalid --net-profile: ${args.netProfile}`);
+  }
+
   return args;
 }
 
@@ -274,7 +289,7 @@ function createStatusPrinter() {
 
     let line = '';
     if (status.phase === 'metadata') {
-      line = `Metadata: infohash ${status.infoHashHex} peers ${status.peersKnown}`;
+      line = `Metadata: stage ${status.metadataStage || '-'} peers ${status.peersKnown} tried ${status.metadataPeersTried || 0}`;
     } else if (status.phase === 'downloading' || status.phase === 'verifying') {
       const transport = status.currentTransport || '-';
       line = `Progress ${status.percent.toFixed(2)}% ${formatBytes(status.visibleDone)}/${formatBytes(status.totalLength)} Speed ${formatBytes(status.speedBytes)}/s pieces ${status.completedPieces}/${status.pieceCount} peers ${status.peersSucceeded}/${status.peersTried} transport ${transport}`;
@@ -333,6 +348,7 @@ async function runCliDownload(args) {
       maxUtpProbes: args.maxUtpProbes,
       maxPeerConcurrency: args.maxPeerConcurrency,
       transportMode: args.transportMode,
+      netProfile: args.netProfile,
       allowTransportFallback: args.allowTransportFallback,
       utpConnectTimeoutMs: args.utpConnectTimeoutMs,
       utpRetransmitTimeoutMs: args.utpRetransmitTimeoutMs,
